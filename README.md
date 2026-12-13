@@ -2,6 +2,8 @@
 
 ![Dying Light VR Mod Launcher — sunset over the rooftops of Harran](assets/branding/banner.png)
 
+**AI-assisted development with OpenAI Codex** · [Continue the DXVK adaptation — developer guide](docs/DXVK-HANDOFF.md)
+
 **[Download the Windows x64 launcher v2.5.0](https://github.com/papoulou/Dying-Light-VR/releases/download/portable-v2.5.0/Dying-Light-VR-Portable-V2.5.0.exe)**
 
 Based on [bymodify-ux's Dying Light VR v1.2](https://github.com/bymodify-ux/Dying-Light-VR/releases/tag/v1.2). This edition combines the updated VR controls and objective markers with DXVK, OpenXR and per-eye anti-aliasing. The launcher includes all mod files and supports French and English.
