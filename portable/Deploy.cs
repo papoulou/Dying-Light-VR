@@ -18,7 +18,7 @@ sealed class Deploy {
     public Action<string> report=delegate {};
     readonly Dictionary<string,byte[]> files=new Dictionary<string,byte[]>();
     public Deploy(string folder,string docs){
-        if(!Valid(folder)||String.IsNullOrEmpty(docs)) throw new IOException("Sélectionnez le dossier Steam de Dying Light. Le dossier Documents doit être accessible.");
+        if(!Valid(folder)||String.IsNullOrEmpty(docs)) throw new IOException(Lang.T("Sélectionnez le dossier Steam de Dying Light. Le dossier Documents doit être accessible.","Select the Dying Light Steam folder. The Documents folder must be accessible."));
         root=Path.GetFullPath(folder);
         video=Path.Combine(docs,@"DyingLight\out\settings\video.scr");
         store=Path.Combine(root,".dlvr-portable-22");
@@ -63,16 +63,16 @@ sealed class Deploy {
     static void CheckPath(string p){
         for(string q=p;!String.IsNullOrEmpty(q);q=Path.GetDirectoryName(q)){
             if((File.Exists(q)||Directory.Exists(q))&&(File.GetAttributes(q)&FileAttributes.ReparsePoint)!=0)
-                throw new IOException("Lien de dossier ou de fichier détecté. Vérifiez le chemin " + q);
+                throw new IOException(Lang.T("Lien de dossier ou de fichier détecté. Vérifiez le chemin ","File or folder link detected. Check the path ") + q);
         }
     }
     static void Closed(){
         foreach(string n in new[]{"DyingLightGame","DyingLightVR_Launcher"})
-            if(Process.GetProcessesByName(n).Length!=0)throw new IOException("Fermez le jeu et le lanceur d’origine avant de continuer.");
+            if(Process.GetProcessesByName(n).Length!=0)throw new IOException(Lang.T("Fermez le jeu et le lanceur d’origine avant de continuer.","Close the game and the original launcher before proceeding."));
     }
     public static byte[] Resource(string one,Dictionary<string,byte[]> all){
         using(var s=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload")){
-            if(Hash(s)!=Seal.Hash)throw new IOException("Contenu du lanceur endommagé.");
+            if(Hash(s)!=Seal.Hash)throw new IOException(Lang.T("Contenu du lanceur endommagé.","The launcher package is damaged."));
             s.Position=0;
             using(var z=new ZipArchive(s,ZipArchiveMode.Read)){
                 foreach(var e in z.Entries){
@@ -85,7 +85,7 @@ sealed class Deploy {
                 }
             }
         }
-        if(one!=null)throw new IOException("Ressource manquante.");
+        if(one!=null)throw new IOException(Lang.T("Ressource manquante.","Missing resource."));
         return null;
     }
     public static string Set(string t,string key,string v){
@@ -137,7 +137,7 @@ sealed class Deploy {
                 string copy=Path.Combine(store,h);
                 CheckPath(copy);
                 if(!File.Exists(copy))Write(copy,File.ReadAllBytes(f));
-                if(Digest(copy)!=h)throw new IOException("Sauvegarde non vérifiée pour "+k);
+                if(Digest(copy)!=h)throw new IOException(Lang.T("Sauvegarde non vérifiée pour ","Backup verification failed for ")+k);
             }
             data[k]=h;
         }
@@ -149,20 +149,20 @@ sealed class Deploy {
     Dictionary<string,string> Read(string path){
         string[] lines=File.ReadAllLines(path);
         bool legacy=lines.Length==files.Count;
-        if((!legacy && lines.Length!=files.Count+1)||lines[0]!=video)throw new IOException("Sauvegarde incomplète ou liée à un autre dossier Documents.");
+        if((!legacy && lines.Length!=files.Count+1)||lines[0]!=video)throw new IOException(Lang.T("Sauvegarde incomplète ou liée à un autre dossier Documents.","The backup is incomplete or linked to another Documents folder."));
         var data=new Dictionary<string,string>();
         foreach(string l in lines.Skip(1)){
             int pos=l.IndexOf(' ');
             string k=l.Substring(pos+1),h=l.Substring(0,pos);
-            if(!files.ContainsKey(k)||!Regex.IsMatch(h,"^(-|[0-9a-f]{64})$"))throw new IOException("Index de sauvegarde invalide.");
+            if(!files.ContainsKey(k)||!Regex.IsMatch(h,"^(-|[0-9a-f]{64})$"))throw new IOException(Lang.T("Index de sauvegarde invalide.","Invalid backup index."));
             if(h!="-"){
                 string f=Path.Combine(store,h);
                 CheckPath(f);
-                if(Digest(f)!=h)throw new IOException("Sauvegarde corrompue pour "+k);
+                if(Digest(f)!=h)throw new IOException(Lang.T("Sauvegarde corrompue pour ","Corrupt backup for ")+k);
             }
             data.Add(k,h);
         }
-        if(legacy && data.ContainsKey(Native))throw new IOException("Index incomplet.");
+        if(legacy && data.ContainsKey(Native))throw new IOException(Lang.T("Index incomplet.","Incomplete index."));
         return data;
     }
 #if TEST
@@ -174,12 +174,12 @@ sealed class Deploy {
             string f=Target(kv.Key),h=kv.Value;
             string current=Digest(f);
             if(current==h)continue;
-            if(before!=null&&before[kv.Key]!=current)throw new IOException("Fichier changé pendant la copie "+kv.Key);
+            if(before!=null&&before[kv.Key]!=current)throw new IOException(Lang.T("Fichier changé pendant la copie ","File changed during deployment ")+kv.Key);
             Closed();
-            report("Écriture de "+kv.Key);
+            report(Lang.T("Écriture de ","Writing ")+kv.Key);
             if(h=="-")File.Delete(f);
             else Write(f,files[kv.Key]!=null && Hash(files[kv.Key])==h?files[kv.Key]:File.ReadAllBytes(Path.Combine(store,h)));
-            if(Digest(f)!=h)throw new IOException("Échec du contrôle de "+kv.Key);
+            if(Digest(f)!=h)throw new IOException(Lang.T("Échec du contrôle de ","Verification failed for ")+kv.Key);
             ++i;
 #if TEST
             if(i==failAt){failAt=-1;throw new IOException("test interruption");}
@@ -188,19 +188,19 @@ sealed class Deploy {
     }
     public void Run(bool restore,int scale,int quality,bool afw,int preset=11){
         if(quality<0||quality>4)throw new ArgumentOutOfRangeException(nameof(quality));
-        if(preset!=11 && preset!=13)throw new ArgumentException("Preset DLSS invalide.");
+        if(preset!=11 && preset!=13)throw new ArgumentException(Lang.T("Preset DLSS invalide.","Invalid DLSS preset."));
         string initialNv=Path.Combine(store,"nv-initial.txt"), pendingNv=Path.Combine(store,"nv-pending.txt");
         CheckPath(initialNv);CheckPath(pendingNv);
         Closed();
-        report("Contrôle du pack embarqué…");
+        report(Lang.T("Contrôle du pack embarqué…","Checking embedded package…"));
         files.Clear();Resource(null,files);
-        if(files.Count!=Seal.Count||Hash(files[Core])!=Stable)throw new IOException("Profil V2.4 invalide.");
+        if(files.Count!=Seal.Count||Hash(files[Core])!=Stable)throw new IOException(Lang.T("Profil V2.4 invalide.","Invalid V2.4 profile."));
         files.Add(Native,null);
         foreach(string k in files.Keys)CheckPath(Target(k));
         CheckPath(store);CheckPath(pending);CheckPath(baseline);
         Directory.CreateDirectory(store);
         if(File.Exists(pending)){
-            report("Récupération de l’opération interrompue…");
+            report(Lang.T("Récupération de l’opération interrompue…","Recovering interrupted operation…"));
             Apply(Read(pending),null);
             if(File.Exists(pendingNv))NvPreset.Set(int.Parse(File.ReadAllText(pendingNv)));
             File.Delete(pending);File.Delete(pendingNv);
@@ -210,7 +210,7 @@ sealed class Deploy {
             Configure(scale,quality,afw);
             files[Preset]=Encoding.ASCII.GetBytes(preset+"\r\n");
         }
-        report("Vérification et sauvegarde des fichiers actuels…");
+        report(Lang.T("Vérification et sauvegarde des fichiers actuels…","Checking and backing up existing files…"));
         var target=restore?Read(baseline):files.ToDictionary(x=>x.Key,x=>x.Value==null?"-":Hash(x.Value));
         var prior=File.Exists(baseline)&&!restore?Read(baseline):null;
         var old=Snapshot();
@@ -232,11 +232,31 @@ sealed class Deploy {
             if(nv)NvPreset.Set(desired);
             File.Move(pending,Path.Combine(store,"avant-"+Guid.NewGuid().ToString("N")+".txt"));
         }catch{
-            report("Annulation des modifications…");
+            report(Lang.T("Annulation des modifications…","Rolling back changes…"));
             Apply(old,null);if(nv)NvPreset.Set(previous);File.Delete(pending);File.Delete(pendingNv);throw;
         }
         File.Delete(pendingNv);
         if(restore)File.Delete(initialNv);
         if(restore)File.Move(baseline,Path.Combine(store,"restaure-"+Guid.NewGuid().ToString("N")+".txt"));
+    }
+}
+
+internal static class Lang
+{
+    static string FileName => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DyingLightVR-Portable","language.txt");
+    public static bool English {get; private set;}
+    public static string T(string fr,string en)=>English?en:fr;
+    public static void Load(){
+        try{English=File.ReadAllText(FileName).Trim()=="en";}
+        catch(IOException){English=false;}
+        catch(UnauthorizedAccessException){English=false;}
+    }
+    public static void Set(bool english,bool save){
+        English=english;
+        if(!save)return;
+        try{
+            Directory.CreateDirectory(Path.GetDirectoryName(FileName));
+            File.WriteAllText(FileName,english?"en":"fr");
+        }catch(IOException){}catch(UnauthorizedAccessException){}
     }
 }

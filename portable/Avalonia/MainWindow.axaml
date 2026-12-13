@@ -1,6 +1,6 @@
 ﻿<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
  x:Class="Harran.MainWindow" Width="1120" Height="700" WindowDecorations="None" CanResize="False"
- Title="Dying Light VR • Portable 2.4" WindowStartupLocation="CenterScreen" Background="#101011"
+ Title="Dying Light VR • Portable 2.4.1" WindowStartupLocation="CenterScreen" Background="#101011"
  FontFamily="Segoe UI" Foreground="#FAF8F3">
  <Window.Styles>
    <Style Selector="Button">
@@ -37,7 +37,13 @@
     </StackPanel>
    </Border>
    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,10,12,0">
-    <Button Classes="chrome" x:Name="Min" ToolTip.Tip="Réduire"><Path Stroke="White" StrokeThickness="1.8" Data="M0,6 L14,6"/></Button>
+    <Border Background="#ED111111" CornerRadius="5" Padding="3" Margin="0,0,10,0" VerticalAlignment="Center">
+      <StackPanel Orientation="Horizontal" Spacing="2">
+       <Button x:Name="French" Content="FR" FontWeight="Bold" FontSize="13" Padding="10,4" ToolTip.Tip="Français" AutomationProperties.Name="Français"/>
+       <Button x:Name="English" Content="EN" FontWeight="Bold" FontSize="13" Padding="10,4" ToolTip.Tip="English" AutomationProperties.Name="English"/>
+      </StackPanel>
+     </Border>
+     <Button Classes="chrome" x:Name="Min" ToolTip.Tip="Réduire"><Path Stroke="White" StrokeThickness="1.8" Data="M0,6 L14,6"/></Button>
     <Button Classes="chrome" x:Name="Quit" ToolTip.Tip="Fermer"><Path Stroke="White" StrokeThickness="1.8" Data="M0,0 L13,13 M13,0 L0,13"/></Button>
    </StackPanel>
    <Grid Height="152" Margin="34,0,34,22" VerticalAlignment="Bottom" ColumnDefinitions="296,42,316,42,*" RowDefinitions="34,58,60">
@@ -54,10 +60,10 @@
     </Button>
     <TextBlock Grid.Column="2" Classes="caption" x:Name="Neural" Text="NEURALRENDERINGVR" FontSize="11" VerticalAlignment="Center"/>
     <Grid Grid.Column="2" Grid.Row="1" ColumnDefinitions="*,172">
-     <TextBlock Classes="row" Text="Anticrénelage"/>
+     <TextBlock x:Name="Caption6" Classes="row" Text="Anticrénelage"/>
      <ComboBox Grid.Column="1" x:Name="Quality" HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="37" Background="#EE28292A" BorderBrush="#525254" CornerRadius="3"/>
     </Grid>    <Grid Grid.Column="2" Grid.Row="2" ColumnDefinitions="*,156">
-     <TextBlock Classes="row" Text="Résolution" ToolTip.Tip="Échelle du rendu par œil"/>
+     <TextBlock x:Name="Caption7" Classes="row" Text="Résolution" ToolTip.Tip="Échelle du rendu par œil"/>
      <Border Grid.Column="1" Background="#EE28292A" BorderBrush="#525254" BorderThickness="1" CornerRadius="3" Height="37">
       <Grid ColumnDefinitions="37,*,37">
        <Button x:Name="Less" FontSize="20" Padding="0" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Content="−" ToolTip.Tip="Réduire de 5 points"/>
@@ -66,14 +72,14 @@
       </Grid>
      </Border>
     </Grid>
-    <TextBlock Grid.Column="4" Classes="caption" Text="OPENXR   /   STÉRÉO   /   V2.4" VerticalAlignment="Center"/>
+    <TextBlock x:Name="Caption13" Grid.Column="4" Classes="caption" Text="OPENXR   /   STÉRÉO   /   V2.4.1" VerticalAlignment="Center"/>
     <Grid Grid.Column="4" Grid.Row="1" ColumnDefinitions="*,156">
      <TextBlock Classes="row" x:Name="PresetLabel" Text="Preset DLSS"/>
      <ComboBox Grid.Column="1" x:Name="Preset" HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="37" Background="#EE28292A" BorderBrush="#525254" CornerRadius="3" ToolTip.Tip="Mod et profil NVIDIA de Dying Light"/>
     </Grid>
     <Grid IsVisible="False" ColumnDefinitions="*,Auto">
      <StackPanel VerticalAlignment="Center" Spacing="2">
-      <TextBlock Classes="row" Text="Alternance des yeux"/>
+      <TextBlock x:Name="Caption16" Classes="row" Text="Alternance des yeux"/>
       <TextBlock Text="Alternate Frame Warp (AFW)" Foreground="#BCBCBC" FontSize="12"/>
      </StackPanel>
      <Button x:Name="Afw" Grid.Column="1" Padding="4,7" ToolTip.Tip="Reconstruire la vue opposée à chaque image">
@@ -85,7 +91,7 @@
     </Grid>    <Grid Grid.Row="2" Grid.Column="4" Height="41" ColumnDefinitions="*,10,*">
      <Button x:Name="Install" Classes="outline" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Content="Appliquer"/>
      <Button x:Name="Tools" Grid.Column="2" Classes="outline" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-      <StackPanel Orientation="Horizontal" Spacing="9"><Path VerticalAlignment="Center" Stroke="#EEE" StrokeThickness="1.6" Data="M0 2H16 M0 8H16 M0 14H16 M4 0V4 M12 6V10 M6 12V16"/><TextBlock Text="Outils"/></StackPanel>
+      <StackPanel Orientation="Horizontal" Spacing="9"><Path VerticalAlignment="Center" Stroke="#EEE" StrokeThickness="1.6" Data="M0 2H16 M0 8H16 M0 14H16 M4 0V4 M12 6V10 M6 12V16"/><TextBlock x:Name="Caption20" Text="Outils"/></StackPanel>
      </Button>
     </Grid>
    </Grid>
@@ -93,7 +99,7 @@
     <Grid Margin="34,0" ColumnDefinitions="42,*,Auto,10,Auto">
      <Path VerticalAlignment="Center" Stroke="#FA803B" StrokeThickness="1.8" StrokeJoin="Round" Data="M1 4H11L14 7H26V23H1Z M1 11H26"/>
      <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
-      <TextBlock Text="INSTALLATION STEAM" Classes="caption" FontSize="10" Foreground="#A9ABA9"/>
+      <TextBlock x:Name="Caption21" Text="INSTALLATION STEAM" Classes="caption" FontSize="10" Foreground="#A9ABA9"/>
       <TextBlock x:Name="Folder" TextTrimming="CharacterEllipsis" FontSize="14"/>
      </StackPanel>
      <Button x:Name="Browse" Grid.Column="2" Content="Parcourir…"/>

@@ -8,7 +8,7 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <AssemblyName>Dying-Light-VR-Portable</AssemblyName>
     <RootNamespace>Harran</RootNamespace>
-    <Version>2.4.0</Version>
+    <Version>2.4.1</Version>
     <NuGetAudit>false</NuGetAudit>
     <DebugType>none</DebugType>
     <ImplicitUsings>enable</ImplicitUsings>

@@ -15,9 +15,9 @@ internal static class NvPreset {
     delegate int Fn(IntPtr a,IntPtr b,IntPtr c,IntPtr d);
     static int Call(uint id,IntPtr a=default,IntPtr b=default,IntPtr c=default,IntPtr d=default){
         var ptr=Query(id);
-        if(ptr==IntPtr.Zero)throw new IOException("Fonction NVAPI indisponible.");
+        if(ptr==IntPtr.Zero)throw new IOException(Lang.T("Fonction NVAPI indisponible.","NVAPI function unavailable."));
         int status=Marshal.GetDelegateForFunctionPointer<Fn>(ptr)(a,b,c,d);
-        if(status!=0)throw new IOException($"Profil NVIDIA Dying Light indisponible (NVAPI {id:X8}, code {status}).");
+        if(status!=0)throw new IOException(Lang.T($"Profil NVIDIA Dying Light indisponible (NVAPI {id:X8}, code {status}).",$"Dying Light NVIDIA profile unavailable (NVAPI {id:X8}, code {status})."));
         return status;
     }
     const int Setting=0x10e41df3;
@@ -38,7 +38,7 @@ internal static class NvPreset {
                     Marshal.Copy(new byte[12320],0,mem,12320);
                     Marshal.WriteInt32(mem,65536+12320);
                     Call(0x73bf8338,h,profile,(IntPtr)Setting,mem);
-                    if(Marshal.ReadInt32(mem,4104)!=0)throw new IOException("Format NVIDIA inconnu.");
+                    if(Marshal.ReadInt32(mem,4104)!=0)throw new IOException(Lang.T("Format NVIDIA inconnu.","Unknown NVIDIA format."));
                     if(Marshal.ReadInt32(mem,4108)!=0 || Marshal.ReadInt32(mem,4112)!=0)return -1;
                     return Marshal.ReadInt32(mem,8220);
                 }
@@ -54,7 +54,7 @@ internal static class NvPreset {
                 Call(0xfcbc7e14,h);
                 Call(0x375dbd6b,h);
                 Call(0x7e4a9a0b,h,name,mem);profile=Marshal.ReadIntPtr(mem);
-                if(Current()!=desired.Value)throw new IOException("Le pilote NVIDIA n'a pas retenu le preset.");
+                if(Current()!=desired.Value)throw new IOException(Lang.T("Le pilote NVIDIA n'a pas retenu le preset.","The NVIDIA driver did not retain the preset."));
                 return desired.Value;
             }finally{
                 Marshal.FreeHGlobal(name);Marshal.FreeHGlobal(mem);
