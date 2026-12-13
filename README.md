@@ -20,6 +20,7 @@ Forget complicated installations, manual DLL replacements and endless configurat
 
 - **Vulkan rendering** — Powered by DXVK.
 - **Automated installation** — Required mod files and dependencies are installed automatically.
+- **NVIDIA DLSS Super Resolution** — Optional per-eye upscaling on GeForce RTX GPUs, with four quality modes and a choice of presets K and M.
 - **OpenXR integration** — Designed for modern VR runtimes.
 - **Side-by-Side (SBS) stereoscopic rendering** — Both eyes are rendered for each stereo frame, delivering immersive 3D without Alternate Eye Rendering (AER).
 - **Performance-focused architecture** — Built with VR performance in mind.
@@ -36,12 +37,30 @@ Forget complicated installations, manual DLL replacements and endless configurat
 
 **That's it. The launcher takes care of the rest.**
 
+## 🎛️ Choosing your image quality
+
+The launcher defaults to **SMAA ×2** on a fresh install. This applies two spatial anti-aliasing passes per eye at the selected resolution.
+
+To use **NVIDIA DLSS Super Resolution** on a GeForce RTX GPU, close the game and open the launcher.
+
+1. Under **Anti-aliasing** (*Anticrénelage*), select **DLSS Quality**, **DLSS Balanced**, **DLSS Performance** or **DLSS Ultra Performance** (shown as *DLSS Ultra perf.*).
+2. Choose **K** or **M** under **DLSS preset** (*Preset DLSS*).
+3. Click **Apply** (*Appliquer*), confirm the changes, then select **Play in VR** (*Jouer en VR*).
+
+DLSS reconstructs each eye separately from a lower internal resolution before the game draws the HUD. Both eyes still render every stereo frame. This feature is independent of NeuralRenderingVR and does not generate extra frames.
+
+**Verify DLSS in the log**
+
+After loading a game, open `dlvr_bootstrap.log` in the game folder. Look for `UPSCALING LIVE` to see the actual input and output resolutions, then check for successful `[VKNGX]` evaluations for both `eye 0` and `eye 1` with `submit=00000001`.
+
 ## 🖥️ Rendering Architecture
 
 ```
 Dying Light (DirectX 11)
           ↓
       DXVK / Vulkan
+          ↓
+   Per-eye SMAA ×2 or DLSS
           ↓
    SBS Stereoscopic Rendering
           ↓
