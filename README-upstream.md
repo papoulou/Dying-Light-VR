@@ -29,6 +29,8 @@ I'd like to thank the following people for their assistance & contributions to t
 
 - **"VR Hud and UI correct"** by **IMIG** (Nexus Mods, Dying Light mod 694) - the VR HUD and menu layout.
 - **CheekyFoveatedDLSS** by **ClarkCheekyKent** - https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS (GPL-3.0). The foveated DLSS / FSR shaders and controls are ported from it.
+- **TheFreeMike** (thefreemike31) - physical climbing is ported from their patch.
+- **leoamaro01** - the grappling hook's rope swing and aiming come from their fork.
 - **Dear ImGui** by Omar Cornut (MIT).
 - **puff** by Mark Adler (zlib licence).
 - **NVIDIA DLSS** and **NVIDIA Image Scaling** (MIT). This software contains source code provided by NVIDIA Corporation.
@@ -49,21 +51,31 @@ If you enjoy the mod and want to support further updates, here's my Ko-fi
 
 - Native VR for Dying Light: true stereo, full 6DoF head tracking, motion controllers. No helper program.
 - Your real arms drive the character's arms, fitted to you by a short arm calibration (standing or seated). Finger tracking on empty hands.
-- Physical melee: swing your weapon to hit. Throw melee weapons and throwables with your hand.
+- Physical melee: swing your weapon to hit. Swing down while falling onto an enemy for a Drop Attack.
+- Throw your melee weapon or gun by letting go of the grip, and catch it out of the air with either hand. Throwables are thrown by hand too.
+- Left-handed play: a Dominant Hand option, and any one-handed melee weapon or gun can be used in the left hand.
 - Manual reload for every gun - magazines, shells, revolvers, the bow and crossbow, even the chainsaw.
-- Two-handed grip for rifles, shotguns, the chainsaw and big melee weapons.
+- Two-handed grip for rifles, shotguns, pistols, the chainsaw and big melee weapons.
+- Optional physical climbing: ledges, pipes, poles, ladders, towers and ziplines with your own hands.
+- Swing on the grappling hook's rope (single player).
 - Body holsters: weapons, items, ammo, healing and the flashlight at your shoulders, hips, chest and head. Weapon, throwable, arrow and bolt wheels.
-- Hands on the world: shove and grab zombies, loot and drag bodies by hand, camouflage by hand, start and steer the buggy with your hands.
+- Hands on the world: shove and grab zombies, loot and drag bodies by hand, camouflage by hand, open chests and trunks, pull levers, fit safe-zone fuses, set trap boxes, start and steer the buggy with your hands.
+- Quest objectives, enemy visibility markers, chase traps and prompts drawn at their real place in the world.
 - Roomscale walking and physical crouching.
 - HUD and menus on panels in 3D space, or on your wrists (optional Wrist HUD).
+- Game changes: storms at any hour, a game hour of about 10 minutes, bigger stacks and backpack, more gore, and you load in at the last safe-zone bed you slept in.
 - Alternate Frame Warp for high frame rates; DLSS, FSR 3.1, FSR 4 and TAA.
+- A Cheats tab for messing around (everything off by default, single player only).
 - A launcher: install, update, switch between VR and flatscreen, change settings, collect logs.
 
 ## Game options
 
-All in the launcher's VR Comfort tab, or in game in the mod menu (hold both thumbstick clicks for 2 seconds).
+In the launcher's VR Comfort tab, or in game in the mod menu (hold both thumbstick clicks for 2 seconds), on its VR Comfort and HUD tabs.
 
 - **Turning:** snap (30 degrees, default) or smooth. The snap angle can be changed.
+- **Dominant Hand:** Right (default) or Left. Left draws one-handed melee weapons, guns and throwables in your left hand, mirrors the holsters and swaps the triggers. Two-handed melee weapons, the bow and the crossbow are held as usual.
+- **Physical climbing:** climb with your hands (off by default). Arm-swing sprint comes with it.
+- **Grappling hook:** swing on the rope (on, single player only), and choose which hand aims it (right by default).
 - **Body follows head:** your character turns with your head and body, and walks where you look (on by default).
 - **Roomscale:** your real steps move your character (on).
 - **Physical crouch:** crouch for real to crouch in game (on). Optional: slide when crouching while sprinting (off).
@@ -71,15 +83,18 @@ All in the launcher's VR Comfort tab, or in game in the mod menu (hold both thum
 - **Hand steadiness:** smooths small hand shake when aiming (on), with strength and response sliders, and a separate melee steadiness.
 - **Hands on the buggy:** start the buggy with the key and steer it with your hands (on).
 - **Finger tracking (empty hands):** your fingers follow yours on the controller (on).
-- **Desktop mirror:** shows the game on your monitor (on).
+- **Loot by hand** and **Open chests and trunks by hand** (both on).
+- **Cutscene / Finisher arms from the game:** your arms play the game's own animation in cutscenes or finishers instead of following you (both off).
 - **Arm calibration:** standing or seated.
+- **Hand position and angle:** move or turn your hands to fit your controllers, or, in the in-game menu, do it for each weapon on its own (Hands & Arms, Advanced, "This weapon").
 - **HUD:** the HUD and menus sit on panels in front of you; distance, height, size and whether the HUD follows you are all adjustable. Hide the HUD entirely if you like.
+- **Objective markers:** shown with Survivor Sense and on a new objective, or all the time if you turn that on. Marker sizes can be changed.
 - **Wrist HUD (optional, off by default):** health, minimap and weapon info on your wrists instead of in front of you.
 - **Controls:** every button can be re-bound in the mod menu's Controls tab, and every holster zone can be moved and resized by hand.
 
 ## Graphics options
 
-In the launcher's Config tab, or in game in the mod menu's Anti-Aliasing tab (restart the game after changing, except sharpening).
+In the launcher's Config tab, or in game in the mod menu's Anti-Aliasing tab (restart the game after changing, except sharpening, Alternate Frame Warp and the desktop mirror).
 
 - **Upscaler / anti-aliasing:**
   - **DLSS** (NVIDIA RTX): DLAA, Quality, Balanced, Performance, Ultra Performance.
@@ -87,7 +102,8 @@ In the launcher's Config tab, or in game in the mod menu's Anti-Aliasing tab (re
   - **FSR 3.1** (any modern GPU): Native AA, Quality, Balanced, Performance.
   - **TAA** (any GPU): native resolution, no upscaling - lighter, softer image.
   - The launcher recommends a mode for your graphics card on first install.
-- **Alternate Frame Warp (AFW):** renders one eye per frame and rebuilds the other, for much higher frame rates. On by default; turn it off in VR Comfort to render both eyes every frame.
+- **Alternate Frame Warp (AFW):** renders one eye per frame and rebuilds the other, for much higher frame rates. On by default; turn it off to render both eyes every frame.
+- **Desktop mirror:** shows the game on your monitor (on).
 - **Sharpening:** optional NVIDIA Image Scaling sharpening (off by default).
 - **Texture sharpness:** anisotropic filtering, 2x to 16x (16x by default).
 - **Lens crop** and **Foveated DLSS / FSR** (both off by default): performance options - skip the parts of the image your headset never shows, and render the edges of your view at lower quality.
@@ -96,7 +112,9 @@ In the launcher's Config tab, or in game in the mod menu's Anti-Aliasing tab (re
 
 ## Controls
 
-Quest / Touch layout, default buttons. Valve Index: X = left A, Y = left B, Menu = press down on the left trackpad.
+Quest / Touch layout, default buttons, Dominant Hand set to Right. Valve Index: X = left A, Y = left B, Menu = press down on the left trackpad.
+
+![Default controls and holsters](assets/branding/controls.png)
 
 ### Left controller
 
@@ -104,11 +122,11 @@ Quest / Touch layout, default buttons. Valve Index: X = left A, Y = left B, Menu
 | --- | --- |
 | Stick | Move |
 | Stick click | Sprint (toggle) |
-| Trigger | Use item (grappling hook, UV light) |
+| Trigger | Use item (grappling hook, UV light). Grappling hook: hold to swing, let go to release |
 | Grip | Tackle while sprinting / holsters / two-handed grip |
 | X | Interact / pick up. Hold: Survivor Sense |
 | Y | Hold: repair weapon |
-| Menu | Inventory / map. Hold: pause |
+| Menu | Inventory / map. Hold: pause, or start a challenge at its prompt |
 | X+Y (STEAMVR ONLY) | Inventory / map. Hold: pause |
 
 ### Right controller
@@ -117,8 +135,8 @@ Quest / Touch layout, default buttons. Valve Index: X = left A, Y = left B, Menu
 | --- | --- |
 | Stick left / right | Turn |
 | Stick click | Kick |
-| Trigger | Shoot / use / grab throwable |
-| Grip | Holsters |
+| Trigger | Shoot / use / grab throwable. On the grappling hook: reel in |
+| Grip | Holsters. Swing and let go: throw the weapon you are holding |
 | A | Jump / climb |
 | B | Crouch / slide. Hold: re-fit your hands |
 | Meta / Oculus button (hold) | Re-centre |
@@ -139,7 +157,10 @@ Quest / Touch layout, default buttons. Valve Index: X = left A, Y = left B, Menu
 | Right shoulder + right trigger (bow) | Take an arrow. Hold: arrow wheel |
 
 - **Melee:** swing the weapon - the trigger does not attack.
-- **Reload:** every gun is reloaded by hand with the left hand.
+- **Throw and catch:** press the grip, swing and let go to throw your melee weapon or gun. Toss it up and grip it with either hand to catch it. The bow and crossbow are not thrown.
+- **Reload:** every gun is reloaded by hand with your free hand.
+- **Gun in the left hand:** the left trigger fires and the right trigger grapples. The holsters flip sides: weapon switch at the left shoulder, item swap at the left hip, ammo at the right hip, heal at the right chest, flashlight at the right side of your head. They flip back when the gun leaves your left hand.
+- **Climbing (when turned on):** grip a ledge, pipe, ladder or cable. Pull down with both hands to climb up, let go mid-push to jump off. The left stick turns you around a pipe or pole.
 - **Zombies:** grab them with the grips, and shove them with an open hand. Shove hard with both hands to break free from a grab.
 
 ## Building from source

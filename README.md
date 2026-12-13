@@ -43,6 +43,10 @@ Forget complicated installations, manual DLL replacements and endless configurat
 
 **That's it. The launcher takes care of the rest.**
 
+## VR controls
+
+See the [controller layout and holsters](assets/branding/controls.png) or open the [full upstream v1.2 controls guide](README-upstream.md#controls). Use the installation instructions above for the Vulkan Edition.
+
 ## 🎛️ Choosing your image quality
 
 The launcher defaults to **SMAA ×2** on a fresh install. This applies two spatial anti-aliasing passes per eye at the selected resolution.
