@@ -373,6 +373,8 @@ bool RigArmAnchorRead(int side, float elbow[3], float fore[9], float wrist[3], f
 // The DRAWN hand's grip socket (side 0 right / 1 left), game world, mtx34 rows: the drawn hand basis + the achieved wrist + drawn x the
 // handholder's authored local (trace 20261120_2000) - where ItemCtlPlace puts a weapon. False = no pose. lidhand's carried item.
 bool RigDrawnHolderRead(int side, float out12[12]);
+// The local player fired: a gun wielded LEFT plays its per-shot hand from now (trace 20261213_1610). Any thread; no left gun = nothing.
+void GunWieldNoteShot();
 // The RIGHT hand's key-pinch point (world): the published grip point + the commanded hand basis x kKeyPinchFromGrip (buggy_poses.inc,
 // the game's frame-600 thumb / index tip midpoint) - buggywheel.cpp's key grab test (RUN BK3). false = no pose or no hand basis yet.
 bool RigGripPinchRead(float pinch[3]);
@@ -759,6 +761,12 @@ void BonesAnimInstall();
 // The player's PlayerFppVis as latched by the BFF080 detour (the first `this` seen), or 0 when not latched / not installed.
 // [VIEWPOS] STAB reads the head stabiliser (INV-306) through it; diag_view_pos=1 installs the detour for that alone.
 uintptr_t BonesAnimPlayerVis();
+// Game thread (swing.cpp BlFrame): the Holder 3x4 ItemCtlPlace last wrote for the slot-0 item, if `model` is that item; its QPC in *qpc.
+// false = no write yet, another model, or a write in progress (trace docs/traces/20261213_1300_left_hand_corr_skip_melee_carry.md).
+bool ItemPlacedHolderRead(const void* model, float out12[12], long long* qpc);
+// Game thread (weaponfx.cpp WeaponFxNote): true = `item`'s object was carried at the end of the last update (the left wield's carry), with the
+// body and the element it rides (trace docs/traces/20261213_1400_weaponfx_carried_latch.md).
+bool LeftCarryRide(uintptr_t item, uintptr_t* body, int* elem);
 // Tick thread (BoneBlendTick): the 5 s window.
 void BonesAnimReport();
 // Plausibility ceiling on |eye - element 48|, metres ([SOLVE]'s IMPLAUSIBLE marker).
@@ -1016,6 +1024,11 @@ uintptr_t HeldItemNow(int h, char* cls, size_t n);
 // Snap turn (comfort_turn_mode=1). Queue one snap from the pad thread: dir +1 right, -1 left. camyaw::Hook applies
 // it on the next LOCAL player update, or drops it (stale / not the normal look controller) and says why.
 void SnapTurnQueue(int dir);
+// trace 20261210_2050 - the game's own pipe / pole hold (camyaw::poleview): PoleViewActive = the local player is on one now (set by
+// the camyaw hook each local update); PoleViewStick = the raw right stick X the pad withheld from the game (0 in a menu), centred = the
+// pad centred the byte this poll (counted for the HOLD END line). Pad poll thread. COST: one interlocked read / two writes.
+bool PoleViewActive();
+void PoleViewStick(float x, bool centred);
 // 1 = the camyaw detour is committed and snaps will be applied; 0 = not installed yet; -1 = the install failed or
 // was refused for this session. *why (optional) names the reason for 0 / -1.
 int SnapTurnStatus(const char** why);

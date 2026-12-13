@@ -56,5 +56,12 @@ int LidHandPoseRow(int side);
 bool LidHandPoseData(int row, int side, const float (**pin)[9], const float (**pinT)[3], const float (**rest)[9],
                      const char* const** names, const char** mesh);
 int LidHandPinCount();
+// Jay's posed fuse hold (trace 20261209_1950): the dlvr_fuse_hold row's frame for hand `side` in the DRAWN SOCKET frame (W = D x rel,
+// 3x4 row-major, translation in column 3). False = no such row, or lid_by_hand off. Read by fusehand at a grab (an event).
+bool LidHandFuseHold(int side, float rel[12]);
+// STEP 2 W2 (trace 20261211_1530): for a weapon mesh (the drawn model's name - "_hq" is tried off when there is no exact row), the row's
+// mirror map T = rel_L x inv(rel_R) (3x4 row-major): a hold in the RIGHT drawn socket frame x T-mapped = Jay's approved LEFT hold in the
+// left socket frame. rowOut = the row (-1 = none -> false). Read by boneblend ItemCtlPlace once per item (an event).
+bool LidHandWieldMap(const char* mesh, float T[12], int* rowOut);
 
 }  // namespace dlvr

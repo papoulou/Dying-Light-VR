@@ -70,7 +70,11 @@ inline LAction FromSetup(const setup::Action& a)
 // For the fresh-install refusal only - the bootstrap's own verdict stays exactly this build's (fixed_data3_md5.h).
 inline bool IsModData3(const std::string& md5)
 {
-    return md5 == kFixedData3Md5 || md5 == "5eb35bd8c784e14a711474bc2c53fa4a"    // GORE1 test pak, 12-06 (trace 20261206_1608)
+    return md5 == kFixedData3Md5 || md5 == "6cef73ecb9ef974375bf6304f334e6ac"    // 1.1 (trace 20261207_1105 moved the pin)
+        || md5 == "bb4bf4c2d49ecd761bdf11a0077cd112"                             // tutorial popup + PRSZM test pak, 12-13 (trace 20261213_2030 moved the pin)
+        || md5 == "d3b4b111b181e21c9bbed972f3305cfc"                             // PRSZM test pak, 12-09 (trace 20261213_1950 moved the pin)
+        || md5 == "a1c9e41f541bce1cc833f6fc983c2a6d"                             // AFW storm-flash pak, 12-07 (trace 20261209_1730 moved the pin)
+        || md5 == "5eb35bd8c784e14a711474bc2c53fa4a"                             // GORE1 test pak, 12-06 (trace 20261206_1608)
         || md5 == "e17c42db5f683516bc2ca336ce4cb611"                             // Better DL port, 12-06 (trace 20261206_1552)
         || md5 == "b887906f7304e7a8cf95a18ea9dcbf66"                             // weather at any hour, 12-06 (trace 20261206_1419)
         || md5 == "935318518b7a3d0624ca4ffb84df18be"                             // 1.07 (trace 20261206_1151)

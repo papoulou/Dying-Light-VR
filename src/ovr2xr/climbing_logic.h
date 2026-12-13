@@ -863,5 +863,31 @@ inline Out Step(State& s, const Frame& f, const Config& c = Config{})
     return out;
 }
 
+// ===== trace 20261210_1104 (Jay: "Yes, build the detour"): the game's falling wind loop while a climbing hand holds =====
+// OUR gamedll +C8A560 (= Mac PlayerVis::UpdateFalling, ENGINE_ARCHITECTURE 11f) starts player_jump_down_wind_loop.wav 2.0 s after the
+// feet last counted as grounded; a physical hold keeps the walk "in the air" with no game controller to excuse it. While climbing
+// owns a hand (ownedMask: controller bits left=1 / right=2, the handover included) on the vis's OWN player, the adapter runs the
+// game's own "not falling" branch instead of the function.
+inline bool FallWindSilenced(unsigned ownedMask, uintptr_t visPlayer, uintptr_t heldPlayer)
+{
+    return (ownedMask & 3u) != 0 && visPlayer != 0 && visPlayer == heldPlayer;
+}
+// The four PlayerVis fields the branch touches: +11276 the "falling stretch running" byte, +11280 the wind loop's handle, +11284 the
+// second sound's handle (id 45, [UNKNOWN] which sound).
+struct FallWindFields { unsigned char started = 0; int wind = 0; int other = 0; };
+// +C8A560 :41-51, in its order: started = 0; stop the wind when > 0; wind = 0; stop + zero the other only when > 0 AND the jump type
+// (MoveController +448) != 4. stop(handle) = IGSObject::StopSound(vis, handle, 0.0). Returns how many handles were stopped.
+template<class StopFn> inline int FallWindStop(FallWindFields& f, int jumpType, StopFn stop)
+{
+    int stopped = 0;
+    const int wind = f.wind;
+    f.started = 0;
+    if (wind > 0) { stop(wind); ++stopped; }
+    const int other = f.other;
+    f.wind = 0;
+    if (other > 0 && jumpType != 4) { stop(other); ++stopped; f.other = 0; }
+    return stopped;
+}
+
 } // namespace climbing
 } // namespace dlvr

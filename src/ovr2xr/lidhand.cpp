@@ -23,6 +23,7 @@
 // LidHandPoll on the pad thread. They share a seqlocked list and a few interlocked longs only.
 #include "lidhand.h"
 #include "fusehand.h"       // FuseHandTick / FuseHandHolding / FuseHandBusy - the fuse panels by hand (trace 20261204_1118)
+#include "switchhand.h"     // SwitchHandTick / SwitchHandHolding / SwitchHandBusy - the lever / safe-zone switch by hand (trace 20261209_1435)
 
 #include "boneblend.h"      // RigGripWorldRead (game world grip pose)
 #include "camhook.h"        // BoneProbeCapturedModel (the player's FPP body model)
@@ -35,9 +36,26 @@
 #include "looting.h"        // LootReachM (the same reach as loot by hand)
 #include "looting_logic.h"  // looting::BoxDist
 #include "promptquad.h"     // PromptQuadTick - the in-world prompt, ticked first in LidHandTick (trace 20261123_1356)
+#include "throwmarks.h"     // ThrowMarksTick - the Multithrow marks at depth, ticked right after it (trace 20261210_1400)
+#include "objmarks.h"       // ObjMarksTick - the quest objective markers at depth, ticked right after that (trace 20261210_1600)
+#include "vismarks.h"       // VisMarksTick - the enemy visibility markers at depth, ticked right after those (trace 20261210_1820)
 #include "rtti_vtable.h"    // RttiFindVtable
 #include "throwable_logic.h"  // throwable::HandHistory - a carriable's let-go velocity (trace 20261126_1500)
 #include "twohand.h"        // RigTwoHandHaptic - the buzz strength (trace 20261118_1905: reuse, no new key)
+// the grip throw's catch (plan 2026-12-11-weapon-throw-catch Task 7, trace 20261211_1500_weapon_catch)
+#include "bodygrab.h"       // BodyGrabHandActive - a hand holding a body does not catch
+#include "meleethrow.h"     // WeaponThrowGrip - the feature's switch (nothing is handed over while it is 0)
+#include "pushgrab.h"       // PushGrabSessionSolo - the catch is off in co-op (spec §6.7)
+#include "weaponcatch.h"    // WeaponCatchPeek / Done / NowMs - the item the grip throw launched
+#include "weaponcatch_logic.h"   // wcatch::Tracker - the catch decision (unit-tested)
+#include "weaponhold.h"     // WeaponHoldLive - the select's entry may be the hold's detour (trace 20261211_1250)
+// F5a, the gun throw (trace docs/traces/20261211_1656_gun_throw.md)
+#include "breakout.h"       // BreakoutPlayerGrabbed - no gun throw while a zombie holds the player (as the melee throw)
+#include "calibscreen.h"    // CalibScreenActive - nor on the calibration screen
+#include "gunthrow_logic.h" // gthrow::Machine - the gun throw's decision (unit-tested)
+#include "overlay.h"        // OverlayVisible - nor with the mod menu up
+#include "swing.h"          // MeleeSwingWindowMs - the velocity's minimum span (the swing detector's own)
+#include "throwable.h"      // ThrowableBusy, ThrowableGripLetGo - the flight detour hands the thrown gun to the catch
 
 #include <windows.h>
 
@@ -74,13 +92,17 @@ namespace dlvr {
 //      game crouched the player); needs the engine export IControlObject::PhysicsBind, named on the READY line when missing.
 //      ALSO the safe-zone fuse panels by hand ride it (fusehand.cpp, trace 20261204_1118, spec 2026-12-04-fuse-panel-by-hand 4.6 -
 //      no key of its own): at 0 FuseHandOnNearby / FuseHandTick / FuseHandHolding / FuseHandBusy return at their first test.
+//      ALSO the lever / safe-zone switch by hand rides it (switchhand.cpp, trace 20261209_1435, spec 2026-12-09-lever-and-safezone-
+//      switch-by-hand 4.8 - no key of its own): at 0 SwitchHandOnNearby / SwitchHandTick / SwitchHandHolding / SwitchHandBusy return
+//      at their first test.
 //      NEXT LAUNCH ONLY (Jay 2026-12-04: "Option 1, restart for lids"; trace 20261204_1405, spec 2026-12-04-loot-by-hand-untangle 11):
 //      the settings row (VR Comfort, "(restart)") reads / writes LidByHandMenu; LidByHand is written ONCE, from it, in
 //      LoadLayerConfig (once-guarded) and never again - a menu change can never strand a carried item, an open lid or a fuse.
 bool  LidByHand = true;       // the value this session runs with (written once at config load)
 bool  LidByHandMenu = true;   // the menu / file value - same compiled default
 // [DEP: lid_open_frac] required-for=where the game's own open fires, as a fraction of the lid's open angle (LidOpenFrac). Tier D
-//      (my call 0.5, spec §4.4). tree=INERT at lid_by_hand=0.
+//      (my call 0.5, spec §4.4). tree=INERT at lid_by_hand=0. ALSO the lever / safe-zone switch's flip point (switchhand.cpp, trace
+//      20261209_1435): the game's TurnOn / TurnOff fires at this fraction of the handle's travel from the end it started at.
 float LidOpenFrac = 0.5f;
 
 namespace {
@@ -390,6 +412,13 @@ struct HandState {
     float freeRel[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
     float freeRestC[3] = {};
     bool  freeSaidNoHolder = false;
+    // THE GRIP THROW's CATCH (plan 2026-12-11 Task 7, trace 20261211_1500): this carry is a weapon OUR catch took out of the air (its
+    // flight stopped by the game's own +6E2730). The right hand's is drawn once the game's take accepts it (R13: not within 0.5 s).
+    bool     caught = false;
+    LONGLONG caughtQpc = 0;
+    bool     promoteSaid = false;  // the "stays carried / draw waiting" line said once per carry
+    bool     waitSaid = false;     // fix list F3a (trace 20261211_1420): the "waits for the game's removal" line said once per carry
+    float    backdated = -1.0f;    // fix list F3a: the +1304 the stop call stamped (-1 = not back-dated) - for the CAUGHT line
 };
 HandState g_hand[2];            // 0 = right, 1 = left (RigGripWorldRead's sides)
 volatile LONG g_busy[2] = {};   // tick -> pad: this hand owns a lid / item, or is next to one
@@ -614,6 +643,201 @@ bool SafeCanExecute(void* trig, void* player, int action, bool* out)
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+
+// ---- THE GRIP THROW's CATCH (plan 2026-12-11-weapon-throw-catch Task 7, trace 20261211_1500_weapon_catch) ----
+// The stop call (R13, Task 1 ruling): DroppedItem vfunc +1568 = +6E2730(item, actor, float, bool) - the game's own plain-drop
+// bookkeeping (+1376 = 0, +1412 = 0, +1304 = now, thrower = the actor). Called only when the item's slot IS gd + that rva.
+constexpr size_t    kDropByActorSlot = 1568;
+constexpr uintptr_t kDropByActorRva  = 0x6E2730;
+using DropByActorFn = void(__fastcall*)(void* item, void* actor, float f, bool b);
+uintptr_t g_dropByActor = 0;   // Ready(): gd + the rva (0 = not resolved: no catch, named)
+// The game's quick-slot select +BD6F60(player, slot, flag) -> char (INV-573; corpus 00BD6F60 :42-104: rows [[player+10648] + 24*slot],
+// hand 0 item at +0, hand 1 at +8, the row count dword [player+10656]). Entry bytes: the set-aside gamedll 97046bba, read 2026-12-11.
+constexpr uintptr_t kSelectSlotRva = 0xBD6F60;
+constexpr unsigned char kSelectSlotHead[15] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18 };
+using SelectSlotFn = char(__fastcall*)(void* player, unsigned slot, char flag);
+SelectSlotFn g_selectSlot = nullptr;   // Ready(): null = a caught weapon is taken into the inventory but not selected (named)
+constexpr size_t   kQsRowsOff = 10648, kQsCountOff = 10656, kQsStride = 24;
+constexpr unsigned kQsMaxRows = 32;
+constexpr size_t   kHand0SelOff = 5808;   // the hand-0 selected reference (+0 handle, +8 item) - fistswap.cpp kSelectedOff
+constexpr int      kFistsType = 10;       // the fists' ItemType (INV-563 control) - fistswap.cpp kFistsType
+// Fix list F3a (trace 20261211_1420): the take's CanExecute +6E2430 :41-42 refuses within 0.5 s of the item's +1304 (float game time),
+// which the stop call stamps = now. Right after the stop it is written back by 0.6 s (> 0.5): the take then waits only for the game's
+// removal of the thrown weapon (WeaponHoldArmed), not 600 ms. +1304's only reader in OUR gamedll is CanExecute (R15 closure); its :22
+// 30 s branch is short-circuited because the thrower (the stop call writes = player) is the taker.
+constexpr size_t   kDropTakeTimeOff = 1304;
+constexpr float    kTakeBackdateSec = 0.6f;
+// Fix list F1 (trace 20261211_1420): the player ignore over the whole catchable flight - +BACA30(player, item+24, 3.0) at TRACKED (= the
+// tracker's backstop) - and its removal with the game's own +BACC10(player, &next, item+24) (erase + NativeModifyInteraction(key, 0), the
+// call the player update's expiry walk makes, +B9F600 :220; a missing key writes *next = 0 and calls nothing). Entry: the set-aside
+// gamedll 97046bba.
+constexpr float     kCatchIgnoreSec = static_cast<float>(dlvr::wcatch::kMaxTrackMs / 1000.0);
+constexpr uintptr_t kUnignoreRva = 0xBACC10;
+constexpr unsigned char kUnignoreHead[16] = { 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20 };
+using UnignoreFn = void**(__fastcall*)(void* player, void** next, void* key);
+UnignoreFn g_unignore = nullptr;   // Ready(): null = OFF (named) - the game's own expiry ends the entry after 3 s
+// Fix list F3b (trace 20261211_1420): PlayerDI::UpdateItem(EHand, bool immediate) (Mac name) = ours +BAEEC0(player, hand, immediate):
+// the CURRENT item set from the selected one now, not after its 0.2 s count-down (R15). `this` = the select's player (+BD23B0 :187-189).
+constexpr uintptr_t kUpdateItemRva = 0xBAEEC0;
+constexpr unsigned char kUpdateItemHead[16] = { 0x48, 0x8B, 0xC4, 0x44, 0x88, 0x40, 0x18, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08, 0x55, 0x57 };
+using UpdateItemFn = void(__fastcall*)(void* player, unsigned hand, char immediate);
+UpdateItemFn g_updateItem = nullptr;   // Ready(): null = OFF (named) - the game's own 0.2 s count-down then draws it
+// The catch decision's state (game thread only).
+dlvr::wcatch::Tracker g_catch;
+unsigned g_catchGen = 0;           // the hand-off the tracker follows (0 = none)
+int      g_catchId = -1;           // its IGSObject id, latched when first seen
+bool     g_catchIdOk = false;
+bool     g_catchIgn = false;       // fix list F1 (trace 20261211_1420): the tracked item's 3 s player ignore is set (removed at its end)
+void*    g_catchIgnObj = nullptr;  // ... on this item
+void*    g_catchTake[2] = {};      // this tick's caught item per hand (0 right, 1 left) - the per-hand take block takes it
+float    g_catchDist[2] = {};
+volatile LONG g_nCatch = 0, g_nCatchEnd = 0, g_nDrawn = 0;
+
+// ---- F5a: THE GUN THROW (design docs/superpowers/specs/2026-12-11-firearm-throw-catch-design.md §2 F5a, trace
+// docs/traces/20261211_1656_gun_throw.md). The game has no firearm throw: ours is its DropItem with an aim point (R9's shape), the hold
+// armed first (the removal runs INSIDE DropItem, G1), the flight watched (G5); the catch is the melee one; the loaded rounds are put back
+// on the caught gun with the game's own setter (F5 READ 2: the clip is a view into the pouch total, so the drop lost none). Entry bytes:
+// the installed gamedll md5 97046bba, read 2026-12-11 (scratchpad f5hex.py; control: the same read gives DropHeadOk's +B9EEF0 bytes and
+// reload.cpp's kAmmoIdHead / kSpareHead exactly). Any mismatch -> the gun throw is OFF, named at READY.
+constexpr uintptr_t kGunSetCountRva = 0x6F2EC0;   // ItemInfo::SetCount (Mac name)(ItemInfo* = item + 64, int): clamps a firearm to its clip
+constexpr unsigned char kGunSetCountHead[22] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20,
+                                                 0x48, 0x8B, 0x41, 0x18, 0x48, 0x8B, 0xF1 };
+constexpr uintptr_t kGunAmmoIdRva = 0x6F2F50;     // const int*(ItemInfo*) - its ammo ItemID (reload.cpp kAmmoIdRva)
+constexpr unsigned char kGunAmmoIdHead[21] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x18, 0x48,
+                                               0x8B, 0xF9, 0x48, 0x83, 0xC1, 0x18 };
+constexpr uintptr_t kGunPouchRva = 0xBD0270;      // int(player, const int* ammoId, char sub): the pouch count; sub 1 minus the clip
+constexpr unsigned char kGunPouchHead[22] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20,
+                                              0x48, 0x8B, 0x81, 0x38, 0x09, 0x00, 0x00 };
+using GunSetCountFn = unsigned long long(__fastcall*)(void* info, int count);
+using GunAmmoIdFn = const int*(__fastcall*)(void* info);
+using GunPouchFn = int(__fastcall*)(void* player, const int* ammoId, char sub);
+GunSetCountFn g_gunSetCount = nullptr;   // Ready(): null = OFF (named)
+GunAmmoIdFn   g_gunAmmoId = nullptr;
+GunPouchFn    g_gunPouch = nullptr;
+bool          g_gunOk = false;           // Ready(): DropItem and the three above all resolved
+constexpr unsigned long long kFirearmMask = 0x2501FC0000ULL;   // types 18-24, 32, 34, 37 - the game's own firearm test (+6F2EC0, +DB02F0)
+constexpr int    kCrossbowType = 37;     // OUT (Jay: bows / crossbows "require alot of work"); INV-676 "group 5 (Crossbow)"
+constexpr size_t kItemCountOff = 64;     // ItemInfo at item + 64; its first int = a firearm's loaded count (R15b)
+constexpr float  kGunAimM = 20.0f;       // the aim point: the hand's world position + this along its world velocity (my value)
+constexpr double kGunRecMs = 15000.0;    // a throw's record is dropped this long after it (no catch - its rounds stay spare)
+constexpr int    kGunWorldRing = 32;
+// Game thread only.
+dlvr::gthrow::Machine g_gun;
+struct GunWorld { double t[kGunWorldRing]; float p[kGunWorldRing][3]; int head; int n; };
+GunWorld g_gunW = {};                    // the right grip's GAME-WORLD positions while armed (the aim direction)
+struct GunRec { void* obj; int saved; int type; double tMs; long n; };
+GunRec   g_gunRec = {};                  // the last thrown gun's DroppedItem + its saved loaded count (obj null = none)
+long     g_nGunThrow = 0, g_nGunRefused = 0;
+
+bool SelectSlotHeadOk(const unsigned char* p)
+{
+    __try {
+        for (int i = 0; i < 15; ++i) {
+            if (p[i] != kSelectSlotHead[i]) { return false; }
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// 1 = called; 0 = the item's vfunc +1568 is not +6E2730 (or not resolved); -1 = a fault.
+int SafeStopFlight(void* item, void* actor)
+{
+    if (!g_dropByActor || !item) { return 0; }
+    __try {
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(item);
+        const uintptr_t fn = *reinterpret_cast<const uintptr_t*>(vt + kDropByActorSlot);
+        if (fn != g_dropByActor) { return 0; }
+        reinterpret_cast<DropByActorFn>(fn)(item, actor, 0.0f, false);
+        return 1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+// Hand 0's selected item type: -2 = none selected, -1 = a fault, else the ItemType (10 = the fists).
+int SafeHand0Type(void* player)
+{
+    if (!player) { return -1; }
+    __try {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(player) + kHand0SelOff;
+        const uintptr_t ref = *reinterpret_cast<const uintptr_t*>(at);
+        const uintptr_t item = ref ? *reinterpret_cast<const uintptr_t*>(at + 8) : 0;
+        if (!item) { return -2; }
+        const uintptr_t desc = item + 88;
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(desc);
+        const uintptr_t fn = *reinterpret_cast<const uintptr_t*>(vt + 448);
+        if (!fn) { return -1; }
+        return reinterpret_cast<int(__fastcall*)(uintptr_t)>(fn)(desc);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+// The quick-slot row whose hand-0 item is `invItem`: the slot, -1 = in no row, -2 = the rows did not read (or over kQsMaxRows).
+int SafeFindSlot(void* player, void* invItem, unsigned* rows)
+{
+    *rows = 0;
+    if (!player || !invItem) { return -2; }
+    __try {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(player);
+        const unsigned n = *reinterpret_cast<const unsigned*>(p + kQsCountOff);
+        *rows = n;
+        const uintptr_t base = *reinterpret_cast<const uintptr_t*>(p + kQsRowsOff);
+        if (!base || n > kQsMaxRows) { return -2; }
+        for (unsigned s = 0; s < n; ++s) {
+            if (*reinterpret_cast<const uintptr_t*>(base + kQsStride * s) == reinterpret_cast<uintptr_t>(invItem)) {
+                return static_cast<int>(s);
+            }
+        }
+        return -1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -2; }
+}
+// 1 / 0 = the game's own return; -1 = not resolved (its code did not match); -2 = a fault.
+int SafeSelectSlot(void* player, int slot)
+{
+    if (!g_selectSlot) { return -1; }
+    __try { return g_selectSlot(player, static_cast<unsigned>(slot), 0) ? 1 : 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -2; }
+}
+// Fix list F1 / F3b head checks: the first n bytes are exactly `want`.
+bool HeadIs(const void* p, const unsigned char* want, int n)
+{
+    __try {
+        const unsigned char* b = static_cast<const unsigned char*>(p);
+        for (int i = 0; i < n; ++i) {
+            if (b[i] != want[i]) { return false; }
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Fix list F3b: 1 = called; 0 = OFF (its code did not match); -1 = a fault.
+int SafeUpdateItemNow(void* player)
+{
+    if (!g_updateItem) { return 0; }
+    __try { g_updateItem(player, 0, 1); return 1; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+// Fix list F3a: the item's +1304 written back by `sec`. False = a fault. *was = the value before.
+bool SafeBackdateTake(void* item, float sec, float* was)
+{
+    __try {
+        float* p = reinterpret_cast<float*>(static_cast<char*>(item) + kDropTakeTimeOff);
+        *was = *p;
+        *p = *was - sec;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Fix list F1: 1 = removed (the game's call made), 0 = OFF (its code did not match), -1 = a fault.
+int SafeUnignore(void* player, void* obj)
+{
+    if (!g_unignore) { return 0; }
+    if (!player || !obj) { return -1; }
+    __try {
+        void* next = nullptr;
+        g_unignore(player, &next, static_cast<char*>(obj) + kCtlObjOff);
+        return 1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
 // ---- world items (trace 20261120_2210) ----
 // Physics OFF on a held DroppedItem: PhysicsBind slot +256 (type 0, empty name, 1) - the game's own +ECF2E0 call before its bone attach.
 bool SafePhysicsOff(void* obj)
@@ -709,6 +933,13 @@ bool SafeIgnorePlayer(void* player, void* obj)
 {
     if (!g_ignorePlayer || !player || !obj) { return false; }
     __try { g_ignorePlayer(player, static_cast<char*>(obj) + kCtlObjOff, 1.0f); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Fix list F1: the same call for `sec` seconds (a second call on the same key only rewrites its expiry - +BACA30 :58).
+bool SafeIgnoreFor(void* player, void* obj, float sec)
+{
+    if (!g_ignorePlayer || !player || !obj) { return false; }
+    __try { g_ignorePlayer(player, static_cast<char*>(obj) + kCtlObjOff, sec); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool SafeSetLinVel(void* obj, const float v[3])
@@ -815,6 +1046,46 @@ void* SafeDropItem(void* player, void* entry, int count)
     const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     __try { return g_dropItem(player, -1, entry, 0, zero, 0, 1, count, 0); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+// F5a, the gun throw (trace 20261211_1656): the same drop WITH an aim point (R9: a non-zero point -> type 3 + DropByActor, the player
+// as thrower) - remove 1, count 1. Null = not resolved / a fault / the game returned none.
+void* SafeDropItemAt(void* player, void* entry, const float pt[3])
+{
+    if (!g_dropItem || !player || !entry) { return nullptr; }
+    const float p4[4] = { pt[0], pt[1], pt[2], 0.0f };
+    __try { return g_dropItem(player, -1, entry, 0, p4, 0, 1, 1, 0); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+// Hand 0's selected InventoryItem (player+5808: +0 handle, +8 item - SafeHand0Type's read). Null = none / a fault.
+void* SafeHand0Item(void* player)
+{
+    if (!player) { return nullptr; }
+    __try {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(player) + kHand0SelOff;
+        const uintptr_t ref = *reinterpret_cast<const uintptr_t*>(at);
+        return ref ? *reinterpret_cast<void* const*>(at + 8) : nullptr;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+// The rounds back on the caught gun (F5 READ 2): want = min(saved, the pouch count of its ammo id), written by the game's own setter
+// (which also clamps to the clip capacity). 1 = written, 0 = no ammo id, -1 = a fault. *before / *after = the clip around the write.
+int SafeGunRestore(void* player, void* inv, int saved, int* total, int* before, int* want, int* after)
+{
+    *total = *before = *want = *after = -1;
+    if (!g_gunSetCount || !g_gunAmmoId || !g_gunPouch || !player || !inv) { return 0; }
+    __try {
+        void* const info = static_cast<char*>(inv) + kItemCountOff;
+        *before = *static_cast<const int*>(info);
+        const int* id = g_gunAmmoId(info);
+        if (!id) { return 0; }
+        *total = g_gunPouch(player, id, 0);
+        *want = saved < *total ? saved : *total;
+        if (*want < 0) { *want = 0; }
+        g_gunSetCount(info, *want);
+        *after = *static_cast<const int*>(info);
+        return 1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
 // +B9EEF0's first 15 bytes (set-aside gamedll 97046bba, read 2026-11-20 (59); control: the same read of +B9B930 == ExecHeadOk's kHead):
 // mov [rsp+18h],rbx / push rbp / push rsi / push rdi / sub rsp,0F0h. Mismatch = the drop is off, named at READY.
@@ -1023,6 +1294,58 @@ bool Ready()
             g_ignorePlayer ? "ON" : "*** OFF - its code does not match: the object may hit the player as it leaves the hand ***",
             g_replInterval ? "found" : "*** MISSING - not called ***", kPhysNameVfuncOff, kSetLinVelVfuncOff, kGetLinVelVfuncOff,
             lh::kCarryMaxSpeed, kCarryVelWindowMs);
+    }
+    // THE GRIP THROW's CATCH (plan 2026-12-11 Task 7, trace 20261211_1500): each call on its own; not in `missing`.
+    {
+        g_dropByActor = gdb + DLVR_LID_GD_RVA(kDropByActorRva);
+        void* sp = reinterpret_cast<void*>(gdb + DLVR_LID_GD_RVA(kSelectSlotRva));
+        // The hold after a throw (weaponhold.cpp, trace 20261211_1250) may have detoured the entry first: our jmp, its calls OTHER.
+        g_selectSlot = (SelectSlotHeadOk(static_cast<const unsigned char*>(sp)) || WeaponHoldLive()) ? reinterpret_cast<SelectSlotFn>(sp)
+                                                                                                    : nullptr;
+        // Fix list F1 / F3b (trace 20261211_1420): each refused on its own by its entry bytes, named below.
+        void* un = reinterpret_cast<void*>(gdb + DLVR_LID_GD_RVA(kUnignoreRva));
+        g_unignore = HeadIs(un, kUnignoreHead, 16) ? reinterpret_cast<UnignoreFn>(un) : nullptr;
+        void* ui = reinterpret_cast<void*>(gdb + DLVR_LID_GD_RVA(kUpdateItemRva));
+        g_updateItem = HeadIs(ui, kUpdateItemHead, 16) ? reinterpret_cast<UpdateItemFn>(ui) : nullptr;
+        // [PROBE: GRIPTHROW] gate=lid_by_hand  site=FLAT  log-only=no
+        LOG("lidhand: [GRIPTHROW] CATCH READY (logged unconditionally) - weapon_throw_grip %d | stop call = the item's vfunc +%zu, made only "
+            "when it is +%llX (else no catch, named) | quick-slot select +%llX %s | reach %.2f m (loot_reach_m), in the air only, backstop "
+            "%.0f ms | F3a: the take stamp +%zu written back %.1f s after the stop; a right catch is drawn once the game has removed the "
+            "thrown weapon and its own take accepts it | F1: player ignore %.1f s over the flight (+%llX %s), removed by +%llX %s | F3b: "
+            "UpdateItem(hand 0, immediate) +%llX %s",
+            WeaponThrowGrip ? 1 : 0, kDropByActorSlot, static_cast<unsigned long long>(DLVR_LID_GD_RVA(kDropByActorRva)),
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kSelectSlotRva)),
+            g_selectSlot ? "ON" : "*** OFF - its code does not match the Steam bytes: a right catch is taken into the inventory, not "
+                                  "selected ***",
+            LootReachM, dlvr::wcatch::kMaxTrackMs, kDropTakeTimeOff, kTakeBackdateSec, kCatchIgnoreSec,
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kIgnoreRva)), g_ignorePlayer ? "ON" : "*** OFF (its code does not match) ***",
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kUnignoreRva)),
+            g_unignore ? "ON" : "*** OFF - its code does not match: the game's own expiry ends the ignore (3 s) ***",
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kUpdateItemRva)),
+            g_updateItem ? "ON" : "*** OFF - its code does not match: the game's 0.2 s count-down draws the caught weapon ***");
+    }
+    // F5a, THE GUN THROW (trace 20261211_1656): each call by its entry bytes; all four needed, else the gun throw is OFF (named).
+    {
+        void* sc = reinterpret_cast<void*>(gdb + DLVR_LID_GD_RVA(kGunSetCountRva));
+        g_gunSetCount = HeadIs(sc, kGunSetCountHead, 22) ? reinterpret_cast<GunSetCountFn>(sc) : nullptr;
+        void* ai = reinterpret_cast<void*>(gdb + DLVR_LID_GD_RVA(kGunAmmoIdRva));
+        g_gunAmmoId = HeadIs(ai, kGunAmmoIdHead, 21) ? reinterpret_cast<GunAmmoIdFn>(ai) : nullptr;
+        void* pc = reinterpret_cast<void*>(gdb + DLVR_LID_GD_RVA(kGunPouchRva));
+        g_gunPouch = HeadIs(pc, kGunPouchHead, 22) ? reinterpret_cast<GunPouchFn>(pc) : nullptr;
+        g_gunOk = g_dropItem && g_gunSetCount && g_gunAmmoId && g_gunPouch;
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=FLAT  log-only=no
+        LOG("lidhand: [GRIPTHROW] GUN THROW %s (logged unconditionally) - weapon_throw_grip %d | DropItem +%llX %s | SetCount +%llX %s | "
+            "ammo id +%llX %s | pouch +%llX %s | a free right-grip press with a gun (FireWeaponVis, types 18-24 / 32 / 34; 37 the "
+            "crossbow refused) let go at >= throw_release_speed %.2f m/s forward-or-up (peak of 100 ms, span melee_swing_window_ms "
+            "%.0f) -> the hold armed, the flight watched, DropItem with an aim point %.0f m along the hand's world velocity; a catch "
+            "puts min(saved, pouch) rounds back",
+            g_gunOk ? "READY" : "*** OFF ***", WeaponThrowGrip ? 1 : 0,
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kDropItemRva)),
+            g_dropItem ? "ON" : "*** OFF (its code does not match - Epic has no row) ***",
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kGunSetCountRva)), g_gunSetCount ? "ON" : "*** OFF (its code does not match) ***",
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kGunAmmoIdRva)), g_gunAmmoId ? "ON" : "*** OFF (its code does not match) ***",
+            static_cast<unsigned long long>(DLVR_LID_GD_RVA(kGunPouchRva)), g_gunPouch ? "ON" : "*** OFF (its code does not match) ***",
+            ThrowReleaseSpeed, MeleeSwingWindowMs, kGunAimM);
     }
     // THE INSTANCE CHECK's exports (trace 20261125_1610 v2) - written BEFORE g_ready = 1, read only after it. NOT in `missing`: without
     // them the check is OFF and remembered lids are trusted by address as before (named on the INSTANCE CHECK line below).
@@ -1481,9 +1804,123 @@ void TakeAndDrop(void* item, lh::ItemKind kind, const float* Wd, int action, cha
               zeroed ? "0 (it falls)" : "*** NOT zeroed (faulted) ***");
 }
 
+// The ms since `side`'s catch (-1 = not a caught carry) - for the DRAWN line (fix list F3a's measure). COST: one QPC read, an event.
+double PromoteAgeMs(int side)
+{
+    const LONGLONG c = g_hand[side].caughtQpc;
+    if (!g_hand[side].caught || !c) { return -1.0; }
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return QpcMs(q.QuadPart) - QpcMs(c);
+}
+
+// THE GRIP THROW's CATCH (plan 2026-12-11 Task 7, trace 20261211_1500): a caught weapon, already detached by ReleaseItem in WH1's stow
+// order, into the RIGHT hand: the game's take, the one inventory entry it added (a snapshot diff), that entry's quick-slot row, the
+// game's select of the row (+BD6F60). Every outcome is named. An event - never per frame. Game thread.
+void PromoteTake(int side, void* item, bool pass, const char* tail)
+{
+    static InvSnap s_b, s_a;   // ~8 KB each - static (game thread only), as TakeAndDrop's
+    const bool snapB = InvSnapshot(s_b);
+    const bool took = SafeExecute(g_player, item);
+    const bool snapA = InvSnapshot(s_a);
+    void* added = nullptr;
+    int nNew = 0;
+    if (snapB && snapA) {
+        for (int i = 0; i < s_a.n; ++i) {
+            bool old = false;
+            for (int j = 0; j < s_b.n && !old; ++j) { old = s_a.p[i] == s_b.p[j]; }
+            if (!old) {
+                ++nNew;
+                added = s_a.p[i];
+            }
+        }
+    }
+    // F5a (trace 20261211_1656): a caught GUN of ours - its loaded rounds back, right after the take returned (the take's unload and the
+    // game's auto-fill of an empty gun both ran inside it, G3) and before the select. Only the exact DroppedItem our throw returned.
+    if (g_gunRec.obj && g_gunRec.obj == item) {
+        int total = -1, before = -1, want = -1, after = -1;
+        const int rc = (nNew == 1 && added) ? SafeGunRestore(g_player, added, g_gunRec.saved, &total, &before, &want, &after) : -2;
+        if (rc != 1) {   // 1.2 (trace 20261213_2130): only a NOT RESTORED is named - the RESTORED line cut
+            LARGE_INTEGER gq;
+            QueryPerformanceCounter(&gq);
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] GUN ROUNDS #%ld %s - the %s hand's caught gun (DroppedItem %p, type %d) -> InventoryItem %p | saved at "
+                "the throw %d | clip after the take %d (the game's unload / auto-fill) | pouch total %d | written min(saved, pouch) %d | read "
+                "back %d | %.0f ms after the throw",
+                g_gunRec.n, rc == 0 ? "*** NOT RESTORED - no ammo id / a call not resolved ***"
+                : rc == -1 ? "*** NOT RESTORED - FAULTED ***" : "*** NOT RESTORED - the take added no single new entry ***",
+                kSideName[side], item, g_gunRec.type, added, g_gunRec.saved, before, total, want, after, QpcMs(gq.QuadPart) - g_gunRec.tMs);
+        }
+        g_gunRec = GunRec{};
+    }
+    unsigned rows = 0;
+    const int slot = nNew == 1 ? SafeFindSlot(g_player, added, &rows) : -3;
+    const int sel = slot >= 0 ? SafeSelectSlot(g_player, slot) : -3;
+    // Fix list F3b (trace 20261211_1420): the game's own immediate hand update right after its select returned 1 - the WeaponVis is made
+    // at the visual's next update, not after UpdateItem's 0.2 s count-down (RUN GT2: 194 ms of empty hand). Hand 0 only.
+    const int upd = sel == 1 ? SafeUpdateItemNow(g_player) : -3;
+    const char* updText = upd == 1 ? "called" : upd == 0 ? "*** OFF (its code did not match) - the game's 0.2 s count-down ***"
+                        : upd == -1 ? "*** FAULTED ***" : "not called (not selected)";
+    const int t0 = SafeHand0Type(g_player);
+    char slotText[160];
+    if (slot >= 0) {
+        sprintf_s(slotText, "row %d of %u", slot, rows);
+    } else if (slot == -1) {
+        sprintf_s(slotText, "*** NOT IN A SLOT (%u rows) - the weapon is in the inventory (the game's own pickup), not drawn ***", rows);
+    } else if (slot == -2) {
+        sprintf_s(slotText, "*** the rows did not read (count %u) ***", rows);
+    } else {
+        strcpy_s(slotText, "not looked up (the take added no single new entry)");
+    }
+    const char* selText = sel == 1 ? "returned 1 (selected)" : sel == 0 ? "*** returned 0 - the game refused (its own gates) ***"
+                        : sel == -1 ? "*** OFF (its code did not match) ***" : sel == -2 ? "*** FAULTED ***" : "not called";
+    // 1.2 (trace 20261213_2130): named only when something in the draw failed - a clean DRAWN line is cut
+    if (sel != 1 || upd != 1 || !took || !(snapB && snapA)) {
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("lidhand: [GRIPTHROW] %s%s - the %s hand's caught weapon %p | the game's take (+B9B930) %s | inventory %s: %d new entr%s %p | "
+            "quick slot %s | select +BD6F60 %s | UpdateItem(hand 0, immediate) +BAEEC0 %s | hand 0 now type %d (10 = fists, -2 = none) | "
+            "%.0f ms after the catch%s",
+            sel == 1 ? "DRAWN" : "NOT DRAWN", pass ? " (PASS from the left hand)" : "", kSideName[side], item,
+            took ? "called" : "*** FAULTED ***", (snapB && snapA) ? "read" : "*** NOT READ ***", nNew, nNew == 1 ? "y" : "ies", added,
+            slotText, selText, updText, t0, PromoteAgeMs(side), tail);
+    }
+    if (sel == 1) {
+        InterlockedIncrement(&g_nDrawn);
+        // the take's buzz (no new key) - on the hand that caught it (step 2: a left catch is drawn in the left hand)
+        const bool leftWield = side == 1 && !pass;
+        if (RigTwoHandHaptic > 0.0f) { PulseController(leftWield ? kLeftHand : kRightHand, RigTwoHandHaptic, 40); }
+        // RUN F5B1 fix (trace 20261211_2000): a RIGHT draw ends any armed left wield - at 19:06:08 the take handed the right catch the
+        // SAME InventoryItem pointer as the thrown left gun, and the still-armed wield drew it LEFT.
+        if (!leftWield) { WieldLeftEnd(pass ? "the right hand took the weapon from the left (a pass)" : "a RIGHT catch's take"); }
+        // left-handed mode fix round 2 (trace 20261213_1904; Jay: the right catch moving to the left hand "needs to be fixed"): in Left mode
+        // the weapon the RIGHT hand caught stays right until another item is drawn. Right mode: nothing. COST: one compare.
+        if (!leftWield && added) { DominantStayRight(added); }
+        // STEP 2 W1 / W6 (trace 20261211_1530; Jay: "A left catch wields it straight away"): a LEFT catch's weapon is drawn in the LEFT
+        // hand when hand 0's type is a one-handed melee (12 Knife / 13 Stick, INV-644); anything else stays drawn in the right, named.
+        if (leftWield) {
+            const bool oneHanded = t0 == 12 || t0 == 13;
+            // F5b stage 1 (trace 20261211_1900): a firearm too - the game's own firearm mask, the crossbow (37) out (Jay: bows "require alot
+            // of work"). Its left hold is the live mirror of the right one; its fingers the family's ready hold mirrored (Jay "A").
+            const bool gun = t0 >= 0 && t0 < 64 && ((kFirearmMask >> t0) & 1ULL) != 0 && t0 != kCrossbowType;
+            const bool arm = (oneHanded || gun) && added;
+            if (arm) {
+                WieldLeftArm(added, gun);   // (its ARMED line cut for 1.2, trace 20261213_2130)
+            } else {
+                // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                LOG("lidhand: [GRIPTHROW] LEFT WIELD REFUSED - InventoryItem %p, hand 0 type %d%s", added, t0,
+                    !added ? " - *** no single added entry *** - drawn in the RIGHT hand"
+                    : " - not a one-handed melee (12 Knife / 13 Stick) nor a firearm: drawn in the RIGHT hand (two-handed melee / bows stay "
+                      "right)");
+            }
+        }
+    }
+}
+
 // The grip opened (or the item was lost) while carrying: stow or give back (spec §4.5).
 // explodedLive (final review finding 3): a held carriable that exploded but is still live - let go where it is, physics on, nothing else.
-void ReleaseItem(int side, bool lost, bool explodedLive = false)
+// promote (plan 2026-12-11 Task 7): a caught weapon goes to the right hand - WH1's stow order (category / locals back, detached), then
+// PromoteTake instead of the stow's plain take. pass = it was carried by the LEFT hand (the right hand took it from there).
+void ReleaseItem(int side, bool lost, bool explodedLive = false, bool promote = false, bool pass = false)
 {
     HandState& H = g_hand[side];
     if (!H.item) { return; }
@@ -1510,7 +1947,7 @@ void ReleaseItem(int side, bool lost, bool explodedLive = false)
         // only where the release reads it (review minor 5): OnItemRelease returns Drop for a Carriable without it
         const bool haveAction = lh::ReleaseNeedsAction(H.kind) && SafeAction(item, g_player, &action);
         const bool inShoulder = InShoulder(side);
-        const lh::ItemRelease what = lh::OnItemRelease(inShoulder, haveAction ? action : -1, H.kind);
+        const lh::ItemRelease what = promote ? lh::ItemRelease::Stow : lh::OnItemRelease(inShoulder, haveAction ? action : -1, H.kind);
         // The item's own category back BEFORE it returns to its hook and before the game's take (trace 20261120_1634).
         char catText[192] = "";   // + the root-element restore text (trace 20261120_2113) - 96 could overflow strcat_s
         if (H.catSet) {
@@ -1587,6 +2024,8 @@ void ReleaseItem(int side, bool lost, bool explodedLive = false)
                 lh::CreditText(cred, credit),
                 ignOk ? "ok" : "*** NOT set ***", velOk ? "set (+432)" : "*** NOT SET ***", rb[0], rb[1], rb[2],
                 rbOk ? "(+440)" : "*** NOT READ ***", catText);
+        } else if (promote && back) {
+            PromoteTake(side, item, pass, catText);
         } else if (what == lh::ItemRelease::Stow && back) {
             const bool ok = SafeExecute(g_player, item);
             InterlockedIncrement(&g_nStow);
@@ -1637,7 +2076,361 @@ void ReleaseItem(int side, bool lost, bool explodedLive = false)
     // the grip's fingers stop BEFORE g_carried clears (trace 20261120_2057): a finger pass that reads -1 writes nothing for this side
     InterlockedExchange(&g_poseRow[side], -1);
     H.poseRow = -1;
+    H.caught = false;   // the grip throw's catch (plan 2026-12-11 Task 7) ends with the carry
+    H.promoteSaid = false;
+    H.waitSaid = false;     // fix list F3a (trace 20261211_1420)
+    H.backdated = -1.0f;
     g_carried[side] = nullptr;
+}
+
+// THE GRIP THROW's CATCH (plan 2026-12-11 Task 7, trace 20261211_1500). A caught weapon carried by `side` goes to the RIGHT hand once
+// the game's own take accepts it: no other weapon drawn in hand 0 (spec §6.4: then the catch stays carried), the item's action and its
+// CanExecute (+6E2430 refuses within 0.5 s of the stop - R13) say yes. pass = the right hand's press on the LEFT hand's caught weapon
+// (an edge - a refusal is said and not retried). The catch's own promotion waits for the game's removal of the thrown weapon (fix list
+// F3a, trace 20261211_1420 - it replaced the 600 ms wait) and retries each tick, said once.
+// True = it was handed to ReleaseItem(promote). COST while waiting: one QPC read, one guarded hand read, two vcalls.
+bool TryPromote(int side, bool pass)
+{
+    HandState& H = g_hand[side];
+    if (!H.item || !H.caught) { return false; }
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    const double ageMs = QpcMs(q.QuadPart) - QpcMs(H.caughtQpc);
+    // Fix list F3a (trace 20261211_1420): the 600 ms wait is gone (the stop's +1304 is back-dated past CanExecute's 0.5 s). The take
+    // waits only while the game has not removed the thrown weapon yet (the hold ARMED) - never taken before that removal (fix list "Not
+    // proposed": the added copy's quick slot while the original still holds it is not read).
+    if (WeaponHoldArmed()) {
+        if (pass) {   // 1.2 (trace 20261213_2130): the PASS REFUSED line only - DRAW WAITS cut
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] PASS REFUSED - the %s hand's caught weapon %p: the game has not removed the thrown weapon yet (the "
+                "hold is armed) | %.0f ms after the catch - it stays in the left hand", kSideName[side], H.item, ageMs);
+        }
+        return false;
+    }
+    const int t0 = SafeHand0Type(g_player);
+    const char* why = nullptr;
+    int action = -1;
+    bool can = false;
+    if (t0 == -1) {
+        why = "hand 0's selected item did not read";
+    } else if (t0 >= 0 && t0 != kFistsType && (side == 0 || pass)) {
+        // (step 2, trace 20261211_1530: a LEFT catch draws whatever hand 0 holds - Jay's A, the game's select puts that weapon away)
+        why = "another weapon is drawn in the right hand (spec: the catch stays carried)";
+    } else if (!SafeAction(H.item, g_player, &action) || !SafeCanExecute(H.item, g_player, action, &can)) {
+        why = "the item's action / CanExecute did not read";
+    } else if (!can) {
+        why = "the game's own take refuses it now (CanExecute +6E2430 false)";
+    }
+    if (why) {
+        if (pass || !H.promoteSaid) {
+            H.promoteSaid = true;
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] %s - the %s hand's caught weapon %p: %s | hand 0 type %d | action %d | %.0f ms after the catch%s",
+                pass ? "PASS REFUSED" : "STAYS CARRIED (retried each tick, said once)", kSideName[side], H.item, why, t0, action, ageMs,
+                pass ? " - it stays in the left hand" : "");
+        }
+        return false;
+    }
+    ReleaseItem(side, false, false, true, pass);
+    return true;
+}
+
+// THE GRIP THROW's CATCH (plan 2026-12-11 Task 7, trace 20261211_1500), once per tick BEFORE the per-hand loop: follows the item
+// throwable.cpp handed over, decides with wcatch::Tracker (in the air only; a press edge, or a held grip, within loot_reach_m of the
+// item's box; never a busy hand; the nearer hand) and on a Catch names the item the loop's take block takes for that hand THIS tick.
+// COST: weapon_throw_grip=0 -> one bool test. On: two squeeze reads per tick (the grip edges must run every tick, so a press that
+// began before an item was tracked is not an edge for it) + one shared SRW lock; while an item is tracked (in the air, <= 3 s): the
+// instance check (3 export calls), one guarded byte, the session read (4 guarded reads), SafeBox, two HandWorldPos.
+void CatchTick()
+{
+    g_catchTake[0] = g_catchTake[1] = nullptr;
+    if (!WeaponThrowGrip) {
+        g_catchGen = 0;
+        g_catchIgn = false;   // F1: an ignore left set ends by the game's own expiry (<= 3 s)
+        return;
+    }
+    WeaponCatchLandProbeTick();   // fix list F1c (trace 20261211_1420): the landing probe's install - one load once live
+    const dlvr::wcatch::Params prm{ LootReachM, dlvr::wcatch::kMaxTrackMs };
+    dlvr::wcatch::Input in{};
+    for (int h = 0; h < 2; ++h) {   // the decision's order: 0 left, 1 right
+        float sq = 0.0f;
+        in.hand[h].gripOk = GetControllerSqueeze(h == 0 ? kLeftHand : kRightHand, sq);
+        in.hand[h].grip = sq;
+    }
+    WeaponCatchItem it{};
+    if (!WeaponCatchPeek(&it)) {
+        in.tracked = false;
+        g_catch.Update(in, prm);
+        g_catchGen = 0;
+        g_catchIgn = false;   // F1: only our own Done clears the hand-off, after its removal below
+        return;
+    }
+    if (it.gen != g_catchGen) {
+        // F1: a newer throw replaced an item whose ignore is still set - removed while the old item still reads alive by its id
+        if (g_catchIgn) {
+            int oldId = -1;
+            bool oldDying = false;
+            const bool alive = g_catchIdOk && ObjIdentity(g_catchIgnObj, &oldId, &oldDying) && !oldDying && oldId == g_catchId;
+            const int rc = alive ? SafeUnignore(g_player, g_catchIgnObj) : -2;
+            if (rc == 0 || rc == -1) {   // 1.2 (trace 20261213_2130): only the two failures - the plain REPLACED line cut
+                // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                LOG("lidhand: [GRIPTHROW] REPLACED - weapon %p by a newer throw | player ignore %s", g_catchIgnObj,
+                    rc == 0 ? "*** NOT removed: +BACC10 OFF - the game's expiry ends it ***" : "*** removal FAULTED ***");
+            }
+            g_catchIgn = false;
+        }
+        g_catchGen = it.gen;
+        bool dying0 = false;
+        g_catchIdOk = ObjIdentity(it.obj, &g_catchId, &dying0) && !dying0;
+        g_catch.Reset();
+    }
+    in.tMs = WeaponCatchNowMs();
+    in.tracked = true;
+    in.rope = it.rope;
+    in.throwMs = it.trackMs;
+    int idNow = -1;
+    bool dying = false;
+    const bool idRead = ObjIdentity(it.obj, &idNow, &dying);
+    in.gone = !g_catchIdOk || !idRead || dying || idNow != g_catchId;
+    unsigned char fl = 0;
+    in.flyingOk = !in.gone && SafeReadByte(reinterpret_cast<uintptr_t>(it.obj) + kDropFlyingOff, &fl);
+    in.flying = fl != 0;
+    const int solo = PushGrabSessionSolo();
+    in.solo = solo == 1;
+    float box[6] = {};
+    const bool boxOk = !in.gone && SafeBox(it.obj, box);
+    for (int h = 0; h < 2; ++h) {
+        const int side = h == 0 ? 1 : 0;   // lidhand: 0 = right, 1 = left
+        float hw[3];
+        const bool hOk = HandWorldPos(side, hw);
+        in.hand[h].distOk = boxOk && hOk;
+        in.hand[h].dist = in.hand[h].distOk ? looting::BoxDist(box, hw) : 0.0f;
+        const HandState& H = g_hand[side];
+        // busy: this hand already carries / owns a lid, holds a fuse / a switch handle / a body, or an earlier poller owns its press
+        // (the climb, a holster, the two-handed hold, a reload - LidHandPoll's owners)
+        in.hand[h].busy = H.item != nullptr || H.lid >= 0 || g_padOwned[side] != 0 || FuseHandHolding(side) || SwitchHandHolding(side) ||
+                          BodyGrabHandActive(h) || (side == 1 && WeaponHandLeft());   // step 2: the left hand holds the weapon (W7)
+    }
+    const dlvr::wcatch::Step st = g_catch.Update(in, prm);
+    using dlvr::wcatch::Ev;
+    if (st.ev == Ev::None) { return; }
+    if (st.ev == Ev::Tracked) {
+        // F1 (trace 20261211_1420): the game's own player ignore over the whole catchable flight (DropItem's 0.7 s entry for the same key
+        // gets the 3 s expiry) - the player's body cannot land it while it is catchable. Game thread (CLevel::Frame's serial post-update).
+        g_catchIgn = !in.gone && SafeIgnoreFor(g_player, it.obj, kCatchIgnoreSec);
+        g_catchIgnObj = it.obj;
+        if (!g_catchIgn || !g_catchIdOk) {   // 1.2 (trace 20261213_2130): only an UNREAD id / an ignore NOT SET - the clean line cut
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] TRACKED #%u - the grip-thrown weapon %p (id %d%s) %.0f ms after the hand-off | flying %d | hands %.2f m "
+                "(left) / %.2f m (right) from its box, reach %.2f | busy L %d R %d | player ignore %.1f s %s",
+                it.gen, it.obj, g_catchId, g_catchIdOk ? "" : " *** UNREAD ***", st.flightMs, in.flying ? 1 : 0,
+                in.hand[0].distOk ? in.hand[0].dist : -1.0f, in.hand[1].distOk ? in.hand[1].dist : -1.0f, LootReachM,
+                in.hand[0].busy ? 1 : 0, in.hand[1].busy ? 1 : 0, kCatchIgnoreSec,
+                g_catchIgn ? "SET (+BACA30)" : g_ignorePlayer ? "*** NOT SET (faulted / the item is gone) ***"
+                                                             : "*** NOT SET - +BACA30 OFF (its code does not match) ***");
+        }
+        return;
+    }
+    // F1: the flight's decision is over - the ignore is removed now (before this tick's take, CatchTick runs before the per-hand loop),
+    // while the item still reads alive by its id; a gone item's entry is left to the game's own expiry.
+    char ignText[112] = "";
+    if (g_catchIgn) {
+        const int rc = (!in.gone && g_catchIdOk) ? SafeUnignore(g_player, it.obj) : -2;
+        sprintf_s(ignText, " | player ignore %s", rc == 1 ? "removed (+BACC10)"
+                  : rc == 0 ? "*** NOT removed: +BACC10 OFF - the game's expiry ends it ***"
+                  : rc == -1 ? "*** removal FAULTED ***" : "left to the game's expiry (the item is gone)");
+        g_catchIgn = false;
+    }
+    WeaponCatchDone(it.gen);
+    InterlockedIncrement(st.ev == Ev::Catch ? &g_nCatch : &g_nCatchEnd);
+    if (st.ev == Ev::Catch) {
+        const int side = st.side == 0 ? 1 : 0;
+        g_catchTake[side] = it.obj;
+        g_catchDist[side] = st.dist;
+        if (std::strchr(ignText, '*')) {   // 1.2 (trace 20261213_2130): only when the ignore's removal failed - the clean CATCH line cut
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] CATCH #%u %s hand - weapon %p %.3f m from the hand (reach %.2f), %.0f ms in the air | grip %.2f | the "
+                "take follows this tick (the stop call, then WH1's world take)%s",
+                it.gen, kSideName[side], it.obj, st.dist, LootReachM, st.flightMs, in.hand[st.side].grip, ignText);
+        }
+        return;
+    }
+    const char* what = st.ev == Ev::Landed ? "LANDED - its flying byte +1376 cleared (landed / stuck / hit / pulled back); on the floor it "
+                                             "is WH1's pickup"
+                     : st.ev == Ev::Expired ? "EXPIRED - still flying at the backstop"
+                     : st.ev == Ev::RopeIgnored ? "ROPE - not offered (the Van Crane rope returns it)"
+                     : st.ev == Ev::CoopOff ? (solo < 0 ? "CO-OP - catch off (the session did not read - treated as co-op)"
+                                                         : "CO-OP - catch off")
+                     : !g_catchIdOk ? "LOST - its id did not read when first seen (the instance check's exports?)"
+                     : in.gone ? "LOST - the item is gone (destroyed, or another object at its address)"
+                               : "LOST - its flying byte did not read";
+    // 1.2 (trace 20261213_2130): only LOST or an ignore failure is named - LANDED / EXPIRED / ROPE / CO-OP cut
+    const bool lost = st.ev != Ev::Landed && st.ev != Ev::Expired && st.ev != Ev::RopeIgnored && st.ev != Ev::CoopOff;
+    if (lost || std::strchr(ignText, '*')) {
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("lidhand: [GRIPTHROW] %s #%u | weapon %p | %.0f ms after the hand-off (backstop %.0f) | hands %.2f / %.2f m (reach %.2f)%s", what,
+            it.gen, it.obj, st.flightMs, prm.maxTrackMs, in.hand[0].distOk ? in.hand[0].dist : -1.0f,
+            in.hand[1].distOk ? in.hand[1].dist : -1.0f, LootReachM, ignText);
+    }
+    // F5a (trace 20261211_1656): our thrown gun was not caught - nothing to restore (its rounds stayed in the pouch as spare, F5 READ 2;
+    // the NOT RESTORED line for this expected outcome cut for 1.2, trace 20261213_2130).
+    if (g_gunRec.obj && g_gunRec.obj == it.obj) { g_gunRec = GunRec{}; }
+}
+
+// F5a (trace 20261211_1656): the right grip's game-world velocity over the newest span >= spanMs of g_gunW (as the machine's own span).
+bool GunWorldVelocity(double spanMs, float v[3], float pos[3])
+{
+    const GunWorld& W = g_gunW;
+    if (W.n < 2) { return false; }
+    const int a = (W.head + kGunWorldRing - 1) % kGunWorldRing;
+    for (int k = 1; k < W.n; ++k) {
+        const int i = (W.head + kGunWorldRing - 1 - k) % kGunWorldRing;
+        const double dt = W.t[a] - W.t[i];
+        if (dt < spanMs) { continue; }
+        if (dt > dlvr::gthrow::kMaxSpanMs || dt <= 0.0) { return false; }
+        const float s = static_cast<float>(1000.0 / dt);
+        for (int c = 0; c < 3; ++c) {
+            v[c] = (W.p[a][c] - W.p[i][c]) * s;
+            pos[c] = W.p[a][c];
+        }
+        return true;
+    }
+    return false;
+}
+
+// F5a: THE THROW (an event). The hold armed and the flight watched BEFORE DropItem - the game's removal and its auto-draw run inside it.
+void GunThrowNow(const dlvr::gthrow::Step& st, int type, double now)
+{
+    ++g_nGunThrow;
+    void* const inv = SafeHand0Item(g_player);
+    int saved = -1;
+    const bool savedOk = inv && InvCountOf(inv, &saved);
+    float wv[3] = {}, wp[3] = {};
+    const bool velOk = GunWorldVelocity(MeleeSwingWindowMs, wv, wp);
+    const float ws = std::sqrt(wv[0] * wv[0] + wv[1] * wv[1] + wv[2] * wv[2]);
+    const char* why = !inv ? "hand 0's selected item did not read" : !savedOk ? "its loaded count (item +64) did not read"
+                    : !velOk ? "no game-world hand motion over the span (RigGripWorldRead)"
+                    : !(ws > 0.01f) ? "the game-world hand velocity is ~0" : nullptr;
+    if (why) {
+        ++g_nGunRefused;
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("lidhand: [GRIPTHROW] GUN THROW #%ld REFUSED - %s | hand 0 type %d InventoryItem %p | forward/up peak %.2f m/s | nothing called, "
+            "the gun stays in the hand", g_nGunThrow, why, type, inv, st.relSpeed);
+        return;
+    }
+    const float k = kGunAimM / ws;
+    const float pt[3] = { wp[0] + wv[0] * k, wp[1] + wv[1] * k, wp[2] + wv[2] * k };
+    // RUN F5B1 fix (trace 20261211_2000): is it the LEFT-wielded gun? A pointer compare only, BEFORE the drop (inv is not read after it)
+    const bool thrownLeft = reinterpret_cast<unsigned long long>(inv) == WieldLeftInv();
+    WeaponHoldArm();
+    ThrowableGripLetGo(false);
+    void* const dropped = SafeDropItemAt(g_player, inv, pt);   // inv may be destroyed by its removal - not read after this
+    if (dropped && thrownLeft) { WieldLeftEnd("the left gun was thrown"); }
+    if (dropped) {
+        g_gunRec = GunRec{ dropped, saved, type, now, g_nGunThrow };   // (the GUN THROW #n line cut for 1.2, trace 20261213_2130)
+    } else {
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("lidhand: [GRIPTHROW] GUN THROW #%ld | hand 0 type %d InventoryItem %p | loaded %d SAVED | forward/up peak %.2f m/s (age %.0f ms, "
+            "threshold %.2f) | held %.0f ms | world velocity (%.2f %.2f %.2f) |%.2f| m/s from (%.3f %.3f %.3f) | aim point (%.2f %.2f %.2f) | "
+            "hold armed, flight watched | DropItem +B9EEF0 -> *** NONE (faulted / the game returned null) - nothing recorded ***",
+            g_nGunThrow, type, inv, saved, st.relSpeed, st.relAgeMs, ThrowReleaseSpeed, st.heldMs, wv[0], wv[1], wv[2], ws, wp[0], wp[1],
+            wp[2], pt[0], pt[1], pt[2]);
+    }
+}
+
+// F5a, THE GUN THROW's tick (trace docs/traces/20261211_1656_gun_throw.md): once per LidHandTick, right before CatchTick (game thread).
+// The melee throw's ThrowFrame cannot carry it - the melee update does not run with a gun drawn (DEV RUN SP2). COST: no gun in hand = one
+// RightHandItemKind load, one raw squeeze read, one 64-bit interlocked read, the machine's compares; a gun in hand = + one guarded vcall
+// (hand 0's type), GetControllerGripPose + GetHeadPose, one atan2 / sin / cos; armed = + RigGripWorldRead. Events only otherwise.
+void GunThrowTick()
+{
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    const double now = QpcMs(q.QuadPart);
+    if (g_gunRec.obj && now - g_gunRec.tMs > kGunRecMs) {
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("lidhand: [GRIPTHROW] GUN ROUNDS #%ld NOT RESTORED - no catch decision on DroppedItem %p within %.0f s of the throw (its flight "
+            "was not watched? see the LET-GO / GRIP FLIGHT lines): its %d round(s) stay in the pouch as spare", g_gunRec.n, g_gunRec.obj,
+            kGunRecMs / 1000.0, g_gunRec.saved);
+        g_gunRec = GunRec{};
+    }
+    const char* cls = nullptr;
+    const int kind = RightHandItemKind(&cls);
+    int type = -3;
+    bool gun = false;
+    // F5b stage 1 Task 6 (trace 20261211_1945): a gun in hand 0 is thrown from the hand that HOLDS it - the left while it is wielded left
+    // (side 1 = the left, lidhand's numbering; a left MELEE never reaches here, kind 1). One load.
+    const bool gunLeft = WeaponHandLeftGun();
+    const int gside = gunLeft ? 1 : 0;
+    const Hand ghand = gunLeft ? kLeftHand : kRightHand;
+    if (WeaponThrowGrip && g_gunOk && kind == 2 && cls && std::strcmp(cls, "FireWeaponVis") == 0 && (!WeaponHandLeft() || gunLeft)) {
+        type = SafeHand0Type(g_player);
+        gun = type >= 0 && type < 64 && ((kFirearmMask >> type) & 1ULL) != 0 && type != kCrossbowType;
+        static bool s_xbowSaid = false;
+        if (type == kCrossbowType && !s_xbowSaid) {
+            s_xbowSaid = true;
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] GUN THROW - a crossbow (type 37) is in hand: never thrown (bows / crossbows are out) | logged once");
+        }
+    }
+    // Fed as NO gun - the melee throw's refusals (meleethrow.cpp ThrowFrame): the hold armed (a thrown weapon not removed yet), a throwable
+    // busy (ruling R24), the right hand holding a body or a carried / caught item, the player grabbed, the mod menu / calibration screen.
+    const bool blocked = gun && (WeaponHoldArmed() || ThrowableBusy() || BodyGrabHandActive(ghand) || BreakoutPlayerGrabbed() ||
+                                 g_hand[gside].item != nullptr || OverlayVisible() || CalibScreenActive());
+    dlvr::gthrow::Input in;
+    in.tMs = now;
+    in.gunInHand = gun && !blocked;
+    float sq = 0.0f;
+    in.gripOk = GetControllerSqueezeRaw(ghand, sq);
+    in.grip = sq;
+    const long long gp = GripThrowPressVerdict();
+    in.pressId = static_cast<unsigned>(static_cast<unsigned long long>(gp) >> 1);
+    in.pressFree = (gp & 1) != 0;
+    if (gun) {
+        XrPosef g{}, h{};
+        in.poseOk = GetControllerGripPose(ghand, g) && GetHeadPose(h);
+        if (in.poseOk) {
+            in.p[0] = g.position.x; in.p[1] = g.position.y; in.p[2] = g.position.z;
+            in.hq[0] = h.orientation.x; in.hq[1] = h.orientation.y; in.hq[2] = h.orientation.z; in.hq[3] = h.orientation.w;
+        }
+        static bool s_firstSaid = false;
+        if (!s_firstSaid) {
+            s_firstSaid = true;
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] GUN THROW FIRST GUN TICK (logged unconditionally) - hand 0 type %d (%s) | blocked %d | %s squeeze ok "
+                "%d value %.2f | press verdict #%u free %d | pose ok %d", type, cls, blocked ? 1 : 0, gunLeft ? "LEFT" : "right",
+                in.gripOk ? 1 : 0, sq, in.pressId, in.pressFree ? 1 : 0, in.poseOk ? 1 : 0);
+        }
+        static bool s_firstLeftSaid = false;
+        if (gunLeft && !s_firstLeftSaid) {
+            s_firstLeftSaid = true;
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] GUN THROW FIRST LEFT-GUN TICK (logged unconditionally) - hand 0 type %d | blocked %d | LEFT squeeze ok "
+                "%d value %.2f | press verdict #%u free %d | pose ok %d - thrown from the LEFT hand", type, blocked ? 1 : 0,
+                in.gripOk ? 1 : 0, sq, in.pressId, in.pressFree ? 1 : 0, in.poseOk ? 1 : 0);
+        }
+    }
+    const dlvr::gthrow::Step st = g_gun.Update(in, ThrowReleaseSpeed, MeleeSwingWindowMs);
+    using dlvr::gthrow::Ev;
+    if (st.ev == Ev::Armed) { g_gunW.head = g_gunW.n = 0; }
+    if (g_gun.armed() || st.ev == Ev::Throw) {
+        float wp[3], wr[9];
+        long long wq = 0;
+        if (RigGripWorldRead(gside, wp, wr, &wq) && wq) {   // F5b: the gun hand's game-world grip (1 = left, MeleeGripPublish)
+            GunWorld& W = g_gunW;
+            const double wt = QpcMs(wq);
+            const int last = (W.head + kGunWorldRing - 1) % kGunWorldRing;
+            if (W.n == 0 || W.t[last] != wt) {
+                W.t[W.head] = wt;
+                W.p[W.head][0] = wp[0]; W.p[W.head][1] = wp[1]; W.p[W.head][2] = wp[2];
+                W.head = (W.head + 1) % kGunWorldRing;
+                if (W.n < kGunWorldRing) { ++W.n; }
+            }
+        }
+    }
+    if (st.ev == Ev::Throw) {
+        GunThrowNow(st, type, now);
+    }   // (the GUN CANCEL lines cut for 1.2, trace 20261213_2130)
 }
 
 }  // namespace
@@ -1816,12 +2609,28 @@ void LidHandTick()
     // the in-world prompt's game-thread half (trace 20261123_1356) - FIRST, before this feature's own gate (it has its own:
     // inworld_prompts=0 -> hide once, then one bool test).
     PromptQuadTick();
+    // the Multithrow marks at depth (trace 20261210_1400) - right after the prompt, before this feature's own gate. Always on (no
+    // switch, trace 20261210_1440).
+    ThrowMarksTick();
+    // the quest objective markers at depth (trace 20261210_1600) - right after the throw marks. No switch for the marker itself; none
+    // of the three ticks reads another's state.
+    ObjMarksTick();
+    // the enemy visibility markers at depth (trace 20261210_1820) - right after the objective markers. No switch; reads no other
+    // tick's state.
+    VisMarksTick();
     // the fuse panels by hand (trace 20261204_1118) - SECOND, before this feature's own gate (fusehand has its own: lid_by_hand=0 -> one
     // bool test). Its inputs: an earlier poller's press (g_padOwned) and this file's own hand ownership (a lid / an item in the hand).
     {
         const bool padOwned[2] = { g_padOwned[0] != 0, g_padOwned[1] != 0 };
-        const bool lidOwns[2] = { g_hand[0].lid >= 0 || g_hand[0].item != nullptr, g_hand[1].lid >= 0 || g_hand[1].item != nullptr };
+        // a hand holding a switch handle cannot take a fuse, and a hand holding a fuse cannot take a handle (trace 20261209_1435)
+        const bool lidOwns[2] = { g_hand[0].lid >= 0 || g_hand[0].item != nullptr || SwitchHandHolding(0),
+                                  g_hand[1].lid >= 0 || g_hand[1].item != nullptr || SwitchHandHolding(1) };
         FuseHandTick(padOwned, lidOwns);
+        // the lever / safe-zone switch by hand (trace 20261209_1435) - THIRD, before this feature's own gate (its own: lid_by_hand=0 ->
+        // one bool test)
+        const bool swOwns[2] = { g_hand[0].lid >= 0 || g_hand[0].item != nullptr || FuseHandHolding(0),
+                                 g_hand[1].lid >= 0 || g_hand[1].item != nullptr || FuseHandHolding(1) };
+        SwitchHandTick(padOwned, swOwns);
     }
     if (!LidByHand || g_ready != 1 || !g_player) {
         g_busy[0] = g_busy[1] = 0;
@@ -1830,6 +2639,9 @@ void LidHandTick()
     }
     Snapshot s;
     const bool haveSnap = ReadSnapshot(s);
+    // A failed (torn) read leaves the counts copied: every use below is behind haveSnap; the grip throw's catch take enters the grab
+    // block without a snapshot (plan 2026-12-11 Task 7), so it must read as EMPTY then.
+    if (!haveSnap) { s.nl = s.ni = s.nloot = 0; }
     // THE INSTANCE CHECK (trace 20261125_1610 v2) - before ANY use of a remembered slot this tick. A container is deleted when no reference
     // object is within 11 m (or none exists: the PlayerDI is replaced at a sleep / an outfit change) and a new one can be built into the
     // freed block at the same address (ENGINE_ARCHITECTURE "Game-object LIFETIME"). Serial with those deletes: both run in CLevel::Frame's
@@ -1952,12 +2764,16 @@ void LidHandTick()
         if (haveRing[i]) { return lh::RingDist(ringC[i], ringN[i], ringR[i], q); }
         return haveEdge[i] ? lh::SegDist(edgeA[i], edgeB[i], q) : -1.0f;
     };
+    // F5a, THE GUN THROW (trace 20261211_1656): decided before the catch (its record is read by PromoteTake / CatchTick, later ticks).
+    GunThrowTick();
+    // THE GRIP THROW's CATCH (plan 2026-12-11 Task 7, trace 20261211_1500): decided before the hands, taken by them below this tick.
+    CatchTick();
     for (int side = 0; side < 2; ++side) {
         HandState& H = g_hand[side];
         float sq = 0.0f;
         const bool down = GetControllerSqueeze(side == 0 ? kRightHand : kLeftHand, sq) && sq >= kGrip;
         // a press a fuse took this tick (or a fuse in this hand) is not a lid / item press (trace 20261204_1118)
-        const bool edge = down && !H.prevDown && !FuseHandHolding(side);
+        const bool edge = down && !H.prevDown && !FuseHandHolding(side) && !SwitchHandHolding(side);
         H.prevDown = down;
         float hw[3];
         const bool haveHand = HandWorldPos(side, hw);
@@ -1998,6 +2814,10 @@ void LidHandTick()
                 ReleaseItem(side, true);
             } else if (explodedLive || !down) {
                 ReleaseItem(side, false, explodedLive);
+            } else if (H.caught) {
+                // the grip throw's catch: the caught weapon is drawn once the game's take accepts it - the right hand's as before; the
+                // LEFT hand's too (step 2, trace 20261211_1530: drawn in the left hand when it is a one-handed melee, PromoteTake)
+                TryPromote(side, false);
             }
             isNear = H.item != nullptr;
             inZone = isNear;
@@ -2143,6 +2963,16 @@ void LidHandTick()
                 }
             }
         }
+        // ---- THE GRIP THROW's CATCH, the pass (plan 2026-12-11 Task 7; spec G6): the right hand's press on the LEFT hand's caught weapon
+        // takes it from there and draws it - the same take + select as the right catch. This press then grabs nothing else.
+        bool passed = false;
+        if (side == 0 && edge && !g_padOwned[0] && H.lid < 0 && !H.item && haveHand && g_hand[1].item && g_hand[1].caught) {
+            float pb[6];
+            if (SafeBox(g_hand[1].item, pb) && looting::BoxDist(pb, hw) <= LootReachM) {
+                passed = true;
+                TryPromote(1, true);
+            }
+        }
         // ---- a new grab: an item first (it lies in an open container), else a lid ----
         if (edge && H.lid < 0 && !H.item && (!haveHand || !haveSnap)) {
             static LONG s_q = 0;
@@ -2153,7 +2983,10 @@ void LidHandTick()
                     haveSnap ? "" : "*** no published gather snapshot ***", s_q);
             }
         }
-        if (H.lid < 0 && !H.item && haveHand && haveSnap) {
+        // (a caught weapon is taken without a gather snapshot - plan 2026-12-11 Task 7; s reads empty then)
+        // step 2 W7 (trace 20261211_1530): the hand holding the left-wielded weapon grabs nothing new (a lid, an item, a catch)
+        const bool wieldBusy = side == 1 && WeaponHandLeft();
+        if (!passed && !wieldBusy && H.lid < 0 && !H.item && haveHand && (haveSnap || g_catchTake[side])) {
             float dl[kMaxPub], di[kMaxPub];
             for (int i = 0; i < s.ni; ++i) {
                 di[i] = -1.0f;
@@ -2267,9 +3100,13 @@ void LidHandTick()
             }
             H.prevZone = zone;
             inZone = inZone || zone;
-            if (edge && !g_padOwned[side] && bi >= 0 && body) {
-                void* item = s.item[bi];
-                const lh::ItemKind kind = static_cast<lh::ItemKind>(s.ikind[bi]);
+            // THE GRIP THROW's CATCH (plan 2026-12-11 Task 7): CatchTick named this hand's caught weapon this tick - it is THE item taken
+            // (not the snapshot's nearest; its flying skip and the carried-items block above are not reached for it).
+            void* const caught = g_catchTake[side];
+            if ((caught || (edge && !g_padOwned[side] && bi >= 0)) && body) {
+                if (caught) { g_catchTake[side] = nullptr; }
+                void* item = caught ? caught : s.item[bi];
+                const lh::ItemKind kind = caught ? lh::ItemKind::Dropped : static_cast<lh::ItemKind>(s.ikind[bi]);
                 // A PILE (HeavyObjectsSpawner, trace 20261126_1500): its own spawn once, then the object it handed out is the one taken
                 if (kind == lh::ItemKind::Carriable && IsVt(item, g_vtHeavySpawner)) {
                     // only when the take can follow (review minor 4, trace 20261126_1800): a spawn whose take is refused leaves its
@@ -2300,8 +3137,15 @@ void LidHandTick()
                 // The hand's GRIP SOCKET, where the game hangs every held item (INV-493: a holder-less item sits at identity on it) -
                 // in the palm; r_hand / l_hand put the item at the wrist (trace 20261120_1900, Jay: "it doesn't sit in the palm").
                 const char* const holderName = side == 0 ? "R_HandHolder" : "L_HandHolder";
+                // THE GRIP THROW's CATCH: the game's own plain-drop bookkeeping first (+6E2730 - +1376 / +1412 cleared, +1304 stamped,
+                // the thrower = the player; R13) - only then is it taken. No stop call -> not taken (it flies on, named below).
+                const int stopRc = caught ? SafeStopFlight(item, g_player) : 1;
+                // Fix list F3a (trace 20261211_1420): the stop's take stamp +1304 written back by 0.6 s, so the game's own take accepts
+                // the caught weapon as soon as the thrown one has been removed (CanExecute :41-42's 0.5 s). Said on the CAUGHT line.
+                float stampWas = -1.0f;
+                const int backRc = (caught && stopRc == 1) ? (SafeBackdateTake(item, kTakeBackdateSec, &stampWas) ? 1 : -1) : 0;
                 // a chest item hangs off its container's hook element; a world item off none (HandCarryTakeWorld refuses one that does)
-                const bool taken = item && SafeElemId(body, holderName, &onElem) && onElem >= 0 &&
+                const bool taken = stopRc == 1 && item && SafeElemId(body, holderName, &onElem) && onElem >= 0 &&
                     (world ? HandCarryTakeWorld(H.carry, item, body, onElem, ident)
                            : (SafeParentMeshElem(item, &home) && home >= 0 &&
                               HandCarryTakeAs(H.carry, item, reinterpret_cast<void*>(owner), home, body, onElem, ident)));
@@ -2310,6 +3154,15 @@ void LidHandTick()
                     H.itemOwner = reinterpret_cast<void*>(owner);
                     H.kind = kind;
                     g_carried[side] = item;
+                    H.caught = caught != nullptr;   // the grip throw's catch (plan 2026-12-11 Task 7)
+                    H.promoteSaid = false;
+                    H.waitSaid = false;
+                    H.backdated = backRc == 1 ? stampWas : -1.0f;
+                    if (caught) {
+                        LARGE_INTEGER cq;
+                        QueryPerformanceCounter(&cq);
+                        H.caughtQpc = cq.QuadPart;
+                    }
                     InterlockedIncrement(&g_nTake);
                     if (RigTwoHandHaptic > 0.0f) { PulseController(side == 0 ? kRightHand : kLeftHand, RigTwoHandHaptic, 40); }
                     // A held DroppedItem stops simulating: physics OFF right after the attach, the same tick (the game's +ECF2E0 does it
@@ -2402,11 +3255,34 @@ void LidHandTick()
                             IsVt(item, g_vtExploding) ? "ExplodingObject" : IsVt(item, g_vtHeavy) ? "HeavyObject" : "*** other class ***",
                             item, itemMesh, H.physOff ? "OFF while held" : "*** NOT switched off ***");
                     }
+                    if (caught && (backRc != 1 || !H.physOff)) {   // 1.2 (trace 20261213_2130): only a failed catch take - CAUGHT cut
+                        char stampText[128];
+                        if (backRc == 1) {
+                            sprintf_s(stampText, "take stamp +1304 %.3f -> %.3f (back-dated %.1f s)", stampWas, stampWas - kTakeBackdateSec,
+                                      kTakeBackdateSec);
+                        } else {
+                            strcpy_s(stampText, "*** take stamp NOT back-dated (faulted) - the game's take waits its 0.5 s ***");
+                        }
+                        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                        LOG("lidhand: [GRIPTHROW] CAUGHT %s hand: weapon %p '%s' - its flight stopped by the game's +6E2730, carried on %s "
+                            "(physics %s) | %s%s", kSideName[side], item, itemMesh, holderName, H.physOff ? "OFF" : "*** NOT OFF ***",
+                            stampText,
+                            side == 0 ? " | drawn once the game has removed the thrown weapon and its take accepts it"
+                                      : " | CARRIED in the left hand (step 1); the right hand's press on it draws it");
+                    }
                 } else {
                     // [PROBE: LIDHAND] gate=lid_by_hand  site=HEADSET  log-only=no
                     LOG("lidhand: [LIDHAND] REFUSED take of %s item %p (%s hand): home element %d, hand element %d - not carried%s",
                         KindName(kind), item, kSideName[side], home, onElem,
                         world ? " (a world item: see WORLD TAKE REFUSED / WORLD CARRY for the reason)" : "");
+                    if (caught) {
+                        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                        LOG("lidhand: [GRIPTHROW] CATCH TAKE REFUSED %s hand: weapon %p | stop call %s | %s", kSideName[side], item,
+                            stopRc == 1 ? "made" : stopRc == 0 ? "*** NOT MADE - its vfunc +1568 is not +6E2730 (or not resolved) ***"
+                                                               : "*** FAULTED ***",
+                            stopRc == 1 ? "the take refused (see REFUSED above) - it falls as a plain drop (WH1's pickup)"
+                                        : "it flies on (the game's own flight)");
+                    }
                 }
             } else if (edge && !g_padOwned[side] && bl >= 0) {
                 const int k = NewLidSlot(s.lid[bl], s.row[bl], s.bone[bl]);
@@ -2514,6 +3390,15 @@ void LidHandTick()
                 }
             }
         }
+        if (g_catchTake[side]) {
+            // THE GRIP THROW's CATCH: CatchTick named a catch for this hand but its take block did not run this tick - said, not kept
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("lidhand: [GRIPTHROW] CATCH NOT TAKEN %s hand: weapon %p - %s; it flies on (no longer offered)", kSideName[side],
+                g_catchTake[side],
+                !body ? "no player body model" : !haveHand ? "no game-world hand this tick" : passed ? "this press passed a weapon"
+                                                         : "the hand already holds a lid / an item");
+            g_catchTake[side] = nullptr;
+        }
         InterlockedExchange(&g_busy[side], isNear ? 1 : 0);
         InterlockedExchange(&g_zone[side], inZone ? 1 : 0);
     }
@@ -2573,8 +3458,9 @@ void LidHandPoll(bool vrGrip, bool leftOwned, bool rightOwned, bool& withholdL1,
     InterlockedExchange(&g_padOwned[1], downL && leftOwned ? 1 : 0);
     InterlockedExchange(&g_padOwned[0], downR && rightOwned ? 1 : 0);
     // a fuse in / within reach of the hand withholds its bumper too (trace 20261204_1118 - the lids' rule)
-    withholdL1 = downL && !leftOwned && (g_busy[1] != 0 || FuseHandBusy(1));
-    withholdR1 = downR && !rightOwned && (g_busy[0] != 0 || FuseHandBusy(0));
+    // ... and a switch handle in / within reach of the hand (trace 20261209_1435)
+    withholdL1 = downL && !leftOwned && (g_busy[1] != 0 || FuseHandBusy(1) || SwitchHandBusy(1));
+    withholdR1 = downR && !rightOwned && (g_busy[0] != 0 || FuseHandBusy(0) || SwitchHandBusy(0));
 }
 
 bool LidHandHandInZone(int side)
@@ -2582,6 +3468,7 @@ bool LidHandHandInZone(int side)
     if (!LidByHand || side < 0 || side > 1) { return false; }
     // a fuse within reach / in the hand: the climb grab and the hip holster yield as at a lid (trace 20261204_1118)
     if (FuseHandBusy(side)) { return true; }
+    if (SwitchHandBusy(side)) { return true; }   // a switch handle within reach / in the hand (trace 20261209_1435)
     if (g_ready != 1) { return false; }
     return g_zone[side] != 0;
 }
@@ -2591,7 +3478,8 @@ bool LidHandCarrying(int side)
     if (!LidByHand || side < 0 || side > 1) { return false; }
     // set at the take, cleared in ReleaseItem (trace 20261120_1815); a fuse in the hand counts as carried - its weapon hidden, R2 /
     // the swing / the climb grab withheld as for a lid item (trace 20261204_1118)
-    return g_carried[side] != nullptr || FuseHandHolding(side);
+    // a switch handle in the hand too (trace 20261209_1435, spec 4.5 note - the fuse precedent: weapon hidden, R2 / swing / climb withheld)
+    return g_carried[side] != nullptr || FuseHandHolding(side) || SwitchHandHolding(side);
 }
 
 bool LidHandIsCarriable(void* obj)
@@ -2612,17 +3500,36 @@ int LidHandPoseRow(int side)
     if (!LidByHand || side < 0 || side > 1) { return -1; }
     const LONG r = g_poseRow[side];   // set at the take after g_carried, -1 before g_carried clears (trace 20261120_2057)
     if (r >= 0 && r < kLidPoseCount) { return static_cast<int>(r); }
-    // a fuse in the hand (trace 20261204_1118, spec 7 "a small-item hold pose from the existing table"): the food_cans_a grip, looked
+    // STEP 2 W3 (trace 20261211_1530): the left-wielded weapon's grip row - Jay's approved left carry fingers. COST: two loads.
+    if (side == 1) {
+        const int w = WieldLeftRow();
+        if (w >= 0 && w < kLidPoseCount) { return w; }
+    }
+    // a fuse in the hand: Jay's posed fuse grip (row dlvr_fuse_hold, trace 20261209_1950; was food_cans_a, trace 20261204_1118), looked
     // up once by name in this TU's table; missing -> -1 (the game's fingers), named once
     if (!FuseHandHolding(side)) { return -1; }
-    static const int s_fuseRow = lh::PoseFind(kLidPoseNames.n, kLidPoseCount, "food_cans_a");
+    static const int s_fuseRow = lh::PoseFind(kLidPoseNames.n, kLidPoseCount, "dlvr_fuse_hold");
     static LONG s_said = 0;
     if (InterlockedIncrement(&s_said) == 1) {
         // [PROBE: FUSEHAND] gate=lid_by_hand  site=HEADSET  log-only=no
-        LOG("lidhand: [FUSEHAND] FUSE GRIP - a fuse in the hand takes pose row %d (food_cans_a)%s", s_fuseRow,
+        LOG("lidhand: [FUSEHAND] FUSE GRIP - a fuse in the hand takes pose row %d (dlvr_fuse_hold, Jay's fuse grip)%s", s_fuseRow,
             s_fuseRow < 0 ? " *** NOT IN THE TABLE - the game's fingers ***" : "");
     }
     return s_fuseRow;
+}
+
+bool LidHandFuseHold(int side, float rel[12])
+{
+    if (!LidByHand || side < 0 || side > 1) { return false; }
+    // the fuse's frame in the drawn socket frame for this side (trace 20261209_1950) - the take's own unpacking (:2392-2396)
+    static const int s_row = lh::PoseFind(kLidPoseNames.n, kLidPoseCount, "dlvr_fuse_hold");
+    if (s_row < 0) { return false; }
+    const LidPoseRow& PR = kLidPoses[s_row];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) { rel[4 * r + c] = PR.relR[side][3 * r + c]; }
+        rel[4 * r + 3] = PR.relT[side][r];
+    }
+    return true;
 }
 
 bool LidHandPoseData(int row, int side, const float (**pin)[9], const float (**pinT)[3], const float (**rest)[9],
@@ -2638,5 +3545,54 @@ bool LidHandPoseData(int row, int side, const float (**pin)[9], const float (**p
 }
 
 int LidHandPinCount() { return kLidPinCount; }
+
+// STEP 2 W2 (trace 20261211_1530): the row's own mirror map T = rel_L x inv(rel_R) (both rigid, the drawn socket frame of each side).
+// The exact mesh name first (rows named *_hq exist), else with a trailing "_hq" removed. False = no row (named by the caller).
+// An event (once per item, ItemCtlPlace's item block) - never per frame.
+bool LidHandWieldMap(const char* mesh, float T[12], int* rowOut)
+{
+    *rowOut = -1;
+    if (!mesh || !*mesh) { return false; }
+    int row = lh::PoseFind(kLidPoseNames.n, kLidPoseCount, mesh);
+    if (row < 0) {
+        char base[128];
+        strncpy_s(base, sizeof(base), mesh, _TRUNCATE);
+        char* dot = strrchr(base, '.');
+        if (dot) { *dot = 0; }
+        const size_t n = strlen(base);
+        if (n > 3 && _stricmp(base + n - 3, "_hq") == 0) {
+            base[n - 3] = 0;
+            row = lh::PoseFind(kLidPoseNames.n, kLidPoseCount, base);
+        }
+        // RUN LW1 (trace 20261211_1530): a worn weapon's drawn mesh carries its wear stage, `<base>_dm_a` / `_dm_b` (INV-644: the same
+        // item, element layouts identical to the base) - it takes its base's grip row (Jay: "it would use the default grip for its parent").
+        const size_t m = strlen(base);
+        if (row < 0 && m > 5 && _strnicmp(base + m - 5, "_dm_", 4) == 0) {
+            base[m - 5] = 0;
+            row = lh::PoseFind(kLidPoseNames.n, kLidPoseCount, base);
+        }
+    }
+    if (row < 0) { return false; }
+    const LidPoseRow& PR = kLidPoses[row];
+    const float* rR = PR.relR[0];
+    const float* tR = PR.relT[0];
+    const float* rL = PR.relR[1];
+    const float* tL = PR.relT[1];
+    // inv(rel_R) = [rR^T | -rR^T tR]
+    float iR[9], iT[3];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) { iR[3 * r + c] = rR[3 * c + r]; }
+    }
+    for (int r = 0; r < 3; ++r) { iT[r] = -(iR[3 * r] * tR[0] + iR[3 * r + 1] * tR[1] + iR[3 * r + 2] * tR[2]); }
+    // T = [rL | tL] x [iR | iT]
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            T[4 * r + c] = rL[3 * r] * iR[c] + rL[3 * r + 1] * iR[3 + c] + rL[3 * r + 2] * iR[6 + c];
+        }
+        T[4 * r + 3] = rL[3 * r] * iT[0] + rL[3 * r + 1] * iT[1] + rL[3 * r + 2] * iT[2] + tL[r];
+    }
+    *rowOut = row;
+    return true;
+}
 
 }  // namespace dlvr

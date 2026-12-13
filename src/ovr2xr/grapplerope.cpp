@@ -22,6 +22,7 @@
 #include "headpose.h"     // GetHeadPose (the yank: the right hand closing on the head)
 #include "throwable.h"    // ThrowableHookSelected - the throw wait's eligibility
 #include "cheats.h"       // CheatGrappleRangeActive - a long catch after LT release auto-pulls (trace 20261205_1300)
+#include "weaponcatch.h"  // TriggersSwapped - F5b stage 1: hold / pull follow the swapped triggers (trace 20261211_1930)
 
 #include <windows.h>
 
@@ -678,12 +679,20 @@ bool GrappleRopeWalk(uintptr_t player, const float in[3], float out[3], bool mov
     const bool floor = FloorNear(player, feet);
     if (floor) { InterlockedIncrement64(&g_wFloor); }
     const bool grounded = air == 0 || floor;
+    // F5b stage 1 Task 5 (trace 20261211_1930): while the triggers are swapped (a gun wielded LEFT) the rope is held on the RIGHT trigger
+    // (the L2 trigger) and pulled on the LEFT one (the yank stays the RIGHT hand's - trace 20261211_2000). One load.
+    const bool swapped = TriggersSwapped();
+    const Hand holdHand = swapped ? kRightHand : kLeftHand;
+    const Hand pullHand = swapped ? kLeftHand : kRightHand;
     float lt = 0.0f, rt = 0.0f;
-    GetControllerTrigger(kLeftHand, lt);
-    GetControllerTrigger(kRightHand, rt);
+    GetControllerTrigger(holdHand, lt);
+    GetControllerTrigger(pullHand, rt);
     const bool held = lt >= gr::kHoldOff;
     const float pull = gr::PullMps(true, rt, gr::kPullMps);
-    // F3: the right hand's closing speed on the head (tracking space; + = toward it). Measured on every rope walk call.
+    // F3: the RIGHT hand's closing speed on the head (tracking space; + = toward it). Measured on every rope walk call.
+    // RUN F5B1 fix (trace 20261211_2000): the yank is the RIGHT hand (the hook hand) in both layouts - swapped, Jay yanked the right hand
+    // (it entered the right hip zone 3 times over the two ropes; the left hand never passed 0.12 m/s toward the head). Its trigger is
+    // still the pull trigger (`rt` above: the LEFT trigger while swapped).
     float closing = 0.0f;
     {
         XrPosef hand, head;

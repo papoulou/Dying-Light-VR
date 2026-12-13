@@ -57,7 +57,7 @@ static void TestMatchRow(bool miss)
     Check(b == -1, "MatchRow nothing at +0.3 m");
 }
 
-// (2) InCapture: 2.9 cm / 29 deg in; 3.1 cm out; 31 deg out (both sockets)
+// (2) InCapture: 5.9 cm / 44 deg in; 6.1 cm out; 46 deg out (both sockets) - Jay 2026-12-09 "60 mm and 45 deg" (was 3 cm / 30 deg)
 static void TestInCapture(bool miss)
 {
     for (int s = 0; s < 2; ++s) {
@@ -65,15 +65,15 @@ static void TestInCapture(bool miss)
         double p[3];
         Perp(S.axis, p);
         auto at = [&](double d, float c[3]) { for (int k = 0; k < 3; ++k) c[k] = static_cast<float>(S.seat[k] + p[k] * d); };
-        float c29[3], c31[3], a29[3], a31[3];
-        at(0.029, c29);
-        at(0.031, c31);
-        Tilt(S.axis, 29.0, a29);
-        Tilt(S.axis, 31.0, a31);
-        if (miss) { Check(fh::InCapture(c31, S.axis, S, fh::kCaptureM, fh::kCaptureDeg) != true, "InCapture deliberate miss: 3.1 cm must be OUT"); continue; }
-        Check(fh::InCapture(c29, a29, S, fh::kCaptureM, fh::kCaptureDeg), "InCapture 2.9 cm / 29 deg in");
-        Check(!fh::InCapture(c31, S.axis, S, fh::kCaptureM, fh::kCaptureDeg), "InCapture 3.1 cm out");
-        Check(!fh::InCapture(S.seat, a31, S, fh::kCaptureM, fh::kCaptureDeg), "InCapture 31 deg out");
+        float c59[3], c61[3], a44[3], a46[3];
+        at(0.059, c59);
+        at(0.061, c61);
+        Tilt(S.axis, 44.0, a44);
+        Tilt(S.axis, 46.0, a46);
+        if (miss) { Check(fh::InCapture(c61, S.axis, S, fh::kCaptureM, fh::kCaptureDeg) != true, "InCapture deliberate miss: 6.1 cm must be OUT"); continue; }
+        Check(fh::InCapture(c59, a44, S, fh::kCaptureM, fh::kCaptureDeg), "InCapture 5.9 cm / 44 deg in");
+        Check(!fh::InCapture(c61, S.axis, S, fh::kCaptureM, fh::kCaptureDeg), "InCapture 6.1 cm out");
+        Check(!fh::InCapture(S.seat, a46, S, fh::kCaptureM, fh::kCaptureDeg), "InCapture 46 deg out");
         // the fuse pointing the WRONG way (long axis reversed) is not in capture
         const float rev[3] = { -S.axis[0], -S.axis[1], -S.axis[2] };
         Check(!fh::InCapture(S.seat, rev, S, fh::kCaptureM, fh::kCaptureDeg), "InCapture reversed fuse out");
@@ -112,6 +112,20 @@ static void TestTwist(bool miss)
     Check(t == fh::kSeatTwistDeg && fh::IsSeated(t), "85 + 6 -> seated, clamped at 90");
     Check(!fh::IsSeated(89.9f), "89.9 not seated");
     Check(fh::AdvanceTwist(50.f, -10.f * sgn, sgn) == 40.f, "twisting back unscrews (50 -> 40)");
+}
+
+// (4b) twist ticks (Jay 2026-12-09 "Twist ticks"): upward across 30 / 60 ticks; within a step, at seated, and unscrewing do not
+static void TestTwistTick(bool miss)
+{
+    if (miss) { Check(fh::TwistTick(25.f, 35.f) != false, "TwistTick deliberate miss: 25 -> 35 must tick"); return; }
+    Check(fh::TwistTick(0.f, 31.f), "TwistTick 0 -> 31 ticks");
+    Check(fh::TwistTick(25.f, 35.f), "TwistTick 25 -> 35 ticks");
+    Check(!fh::TwistTick(31.f, 35.f), "TwistTick 31 -> 35 within a step");
+    Check(fh::TwistTick(59.f, 61.f), "TwistTick 59 -> 61 ticks");
+    Check(!fh::TwistTick(85.f, 90.f), "TwistTick 85 -> 90 is the seat buzz, not a tick");
+    Check(!fh::TwistTick(40.f, 20.f), "TwistTick unscrewing does not tick");
+    Check(fh::TwistTick(20.f, 40.f), "TwistTick re-crossing 30 after unscrewing ticks again");
+    Check(!fh::TwistTick(0.f, 0.f), "TwistTick no motion");
 }
 
 // (5) SocketLocal: 0 -> startLocal, 90 -> endLocal (both sockets, 1e-4); 45 -> translation midway
@@ -223,6 +237,8 @@ int main()
     TestCaptureRefusesOccupiedSocket(true);
     TestTwist(false);
     TestTwist(true);
+    TestTwistTick(false);
+    TestTwistTick(true);
     TestSocketLocal(false);
     TestSocketLocal(true);
     TestOnRelease();

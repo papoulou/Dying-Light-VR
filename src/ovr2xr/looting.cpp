@@ -31,6 +31,7 @@
 #include "loot_grip_arbitration.h"
 #include "lidhand.h"        // LidHandOnNearby - hand-open lids publish / null pick inside NearbyHook (trace 20261118_1711)
 #include "fusehand.h"       // FuseHandOnNearby - the fuse panels' hand-over / null pick beside it (trace 20261204_1118)
+#include "switchhand.h"     // SwitchHandOnNearby - the lever / safe-zone switch hand-over / null pick beside it (trace 20261209_1435)
 #include "lidhand_logic.h"  // lidhand::PromptKeepsGameText - the carriable prompt keeps "Take" (trace 20261126_1815)
 #include "overlay.h"        // OverlayVisible - a blocked input for body grab
 #include "promptquad.h"     // PromptQuadOnSlot - the in-world prompt reads the X slot here (trace 20261123_1356)
@@ -1107,7 +1108,10 @@ void __fastcall NearbyHook(void* player, void* out)
         // panels' hand-over); true = the pick is a fuse panel it is READY on and OFF -> the same game null pick, no prompt
         const bool lidNull = LidHandOnNearby(player, lv->data, lv->count, gz.data, gz.count, &promptLid);
         const bool fuseNull = FuseHandOnNearby(player, lv->data, lv->count, gz.data, gz.count);
-        if (lidNull || fuseNull) {
+        // the lever / safe-zone switch by hand (trace 20261209_1435): also EVERY call (the gathered switches' hand-over); true = the
+        // pick is a switch it is READY on and the game offers its press -> the same game null pick, no prompt
+        const bool switchNull = SwitchHandOnNearby(player, lv->data, lv->count, gz.data, gz.count);
+        if (lidNull || fuseNull || switchNull) {
             if (!CallSetterNull(player)) {
                 InterlockedIncrement(&g_nFault);
             } else {

@@ -51,10 +51,14 @@
 #include "swing.h"
 #include "meleethrow.h"
 #include "throwable.h"
+#include "weaponcatch.h"   // WeaponHandLeft - the grip throw's press follows the weapon hand (step 2, trace 20261211_1530)
 #include "grapplerope.h"   // grapple_rope_swing - the setting + the pad chain step (trace 20261202_1330)
 #include "looting.h"    // loot by hand (spec 2026-10-23-loot-by-hand-design): LootPoll / LootPadByte, the loot_* settings
 #include "lidhand.h"    // hand-open lids (spec 2026-11-18-hand-open-lids-design): LidHandPoll, the lid_* settings
 #include "promptquad.h" // the in-world prompt (trace 20261123_1356): the inworld_prompts setting
+#include "throwmarks.h" // the Multithrow marks at depth (trace 20261210_1400; always on, 20261210_1440): ui_throwmark_size
+#include "objmarks.h"   // the quest objective markers at depth (trace 20261210_1600): ui_objmark_always / ui_objmark_size
+#include "vismarks.h"   // the enemy visibility markers at depth (trace 20261210_1820): ui_vismark_size
 #include "bodygrab.h"   // body grab (plan 2026-10-23-body-grab): BodyGrabHandActive - the trigger bytes; the body_grab_* settings
 #include "camogesture.h"   // the camouflage gesture (plan 2026-11-07-camouflage-gesture): the camo_* settings
 #include "breakout.h"   // physical breakout (plan 2026-10-24-physical-breakout): BreakoutPoll; the breakout_* settings
@@ -96,6 +100,7 @@
 #include "menutap_logic.h"  // the left menu button's tap / hold machine + the co-op teleport latch (INV-745)
 #include "menuchord_logic.h"  // SteamVR: X + Y together = the menu button (trace 20261118_1047_steamvr_xy_menu_chord)
 #include "fovtable_logic.h"   // first-launch FOV rows (no hmd_cache.txt yet)
+#include "submitdrawn_retry.h"   // submit_drawn_image re-enters after a runtime error (trace 20261211_1745_sd_fault_reenter)
 #include "cantview_logic.h"   // canted views -> parallel (LocateViews; trace 20261118_1150_canted_views)
 #include "fovcrop_logic.h"    // SteamVR: the projection view cut to the panel window (trace 20261118_1345_steamvr_panel_crop)
 #include "eyefov_logic.h"     // one frustum for both eyes (INV-597)
@@ -412,12 +417,8 @@ struct SwapChain {
     // call failed in this mode: the next submit leaves the mode and drains the queue.
     bool      qWaited[4] = {};
     bool      sdFault = false;
-    bool      sdWaitOrderFault = false;
     bool      sdPendingWait = false;
     unsigned  sdCompletedWaits = 0;
-    bool      sdRetryUsed = false;
-    long long sdRetryAt = 0;
-    long long sdCheckAt = 0;
 };
 
 struct MirrorTexture {
@@ -1788,6 +1789,14 @@ const Setting kSettings[] = {
            "screen. The VR aim markers stay: the 3D gun and bow reticles, the grapple's icon, and - if grapple_crosshair_marker is "
            "on - the dot that follows where your hand aims the grapple. Takes effect at once while fire_reticle_3d or "
            "grapple_crosshair_marker is on (fire_reticle_3d is on by default); otherwise after a restart."),
+    // trace 20261213_1840 (Jay 2026-12-13: "add the option for left hand mode in VR comfort now. 2 option dropdown; right hand is
+    // default. Titled "Dominant Hand" - Will sit above Grapple aim hand"; holsters "mirrored from the start"). weaponcatch.cpp
+    // DominantHandStep / DominantFlipWanted. Table order = tab order: directly above grapple_aim_hand.
+    S_ENUM("dominant_hand", dlvr::DominantHand, "Dominant Hand", "VR Comfort",
+           "Left: the weapon you draw is held in your LEFT hand - one-handed melee weapons and guns (not the crossbow) - and the "
+           "holsters are mirrored: weapon switch at the left shoulder and item swap at the left hip for the left hand, heal and torch "
+           "on the right for the right hand. A two-handed melee weapon, the crossbow and the bow stay in the right hand, and while you "
+           "hold one the holsters are as for Right. Right: as before. Changes take effect at once.", kLeftRight),
     S_ENUM("grapple_aim_hand", dlvr::GrappleAimHand, "Grapple aiming hand", "VR Comfort",
            "The hand that aims the grappling hook: its icon and where the hook flies. Left: the left hand always aims it, weapon out "
            "or not. Right: with a gun or bow out, the weapon aims it (grapple_aim_from_gun). Changes take effect at once.", kLeftRight),
@@ -2203,9 +2212,9 @@ const Setting kSettings[] = {
            "nor a real pad starts the game's own attack; the VR swing is the attack. Firearms, the bow and empty "
            "hands keep R2. The mod still reads the VR trigger. Default controller layout only. DEFAULT OFF."),
     S_BOOL("throw_enable", ThrowEnable, "VR melee throw", "Controller Bindings",
-           "spec 2026-09-30-melee-throw-design. Hand above the shoulder line + pull the trigger readies the game's own "
-           "melee throw; let go of the trigger mid-throw to throw, a let-go without throw speed cancels. Needs "
-           "melee_swing_mode 1 or 2 and melee_r2_suppress on. HEADSET only. DEFAULT OFF."),
+           "With a melee weapon in your hand, squeeze the grip and let go while swinging forward or up at the throw "
+           "release speed or faster: the game's own melee throw. A slower let-go cancels. The trigger does not throw. Needs "
+           "melee_swing_mode 1 or 2 and melee_r2_suppress on. HEADSET only."),
     S_FLOAT("throw_height_y", ThrowHeightY, -0.5f, 0.3f, "Throw ready height (m)", "Controller Bindings",
             "The hand must be at or above this, metres from the headset (+up), to ready a throw. A guess to start."),
     S_FLOAT("throw_trig_press", ThrowTrigPress, 0.2f, 0.95f, "Throw trigger press", "Controller Bindings",
@@ -2216,6 +2225,14 @@ const Setting kSettings[] = {
             "Forward hand speed at the let-go that throws. Slower cancels. A guess to start."),
     S_FLOAT("throw_swing_holdoff_ms", ThrowSwingHoldoffMs, 0.0f, 1000.0f, "Throw swing hold-off (ms)",
             "Controller Bindings", "The VR swing stays off this long after a throw, so the follow-through does not hit."),
+    // Grip throw (plan 2026-12-11-weapon-throw-catch Task 4): OUTSIDE every DLVR_BETA_LEAN block (memory new-key-must-reach-beta-table).
+    // LOCKED ON (trace 20261213_1805; Jay 2026-12-13: "Weapon throw grip is the new compiled default. It's not an option for players to
+    // turn on or off"): not drawn, the file value never read. The RT throw is off - this is the only melee throw.
+    S_BOOL_LOCKED("weapon_throw_grip", WeaponThrowGrip, "Throw melee weapon with the grip", "Controller Bindings",
+           "spec 2026-12-11-weapon-throw-catch. With a melee weapon in the right hand, squeeze the right grip and let go while "
+           "swinging forward at the throw release speed or faster: the game's own melee throw (the trigger no longer throws). "
+           "A slower let-go cancels. Needs VR melee throw on. A grip held with a weapon readies the throw, so the "
+           "VR swing does not hit while it is held. HEADSET only. LOCKED ON."),
     S_BOOL("throwable_hand_enable", dlvr::ThrowableHandEnable, "Throw grenades by hand", "Controller Bindings",
            "spec 2026-10-14-throwables-design (Build A). With a throwable selected: LT at the LEFT HIP readies it (the "
            "mod holds L2 for you), squeeze RT, swing and let go of RT to throw along your hand. LT at the hip again, a "
@@ -2266,6 +2283,25 @@ const Setting kSettings[] = {
     S_FLOAT("ui_prompt_plate", dlvr::InworldPromptPlate, 0.0f, 1.0f, "Prompts in the world: backing", "VR Comfort",
             "trace 20261123_1830. How dark the backing behind the in-world prompt is: 1.0 = as the game darkens behind its own prompt, "
             "0 = none. Takes effect at once."),
+    // the Multithrow marks at depth (trace 20261210_1400): always on - no switch (Jay: "just bake it", trace 20261210_1440; the key
+    // inworld_throw_marks is retired). group "VR Comfort" = BETA keeps the text; the HUD tab draws the size in its own section
+    // (overlay.cpp DrawHudTab)
+    S_FLOAT("ui_throwmark_size", dlvr::ThrowMarkSizeDeg, 0.5f, 5.0f, "Throw marks in the world: size", "VR Comfort",
+            "trace 20261210_1400. How big the arrows look, in degrees of your view - the same at any distance. 1.8 = the size of the "
+            "game's own flat arrow. Takes effect at once."),
+    // the quest objective markers at depth (trace 20261210_1600): the marker itself has no switch (D-442's precedent); these two
+    // shape it. group "VR Comfort" = BETA keeps the text; the HUD tab draws both in their own section (overlay.cpp DrawHudTab)
+    S_BOOL("ui_objmark_always", dlvr::ObjMarkAlways, "Objective markers in the world: always show", "VR Comfort",
+           "trace 20261210_1600. On: the quest objective marker shows in the world all the time. Off: it shows when the game shows it "
+           "(Survivor Sense) and for 11 seconds when a new objective appears. Takes effect at once."),
+    S_FLOAT("ui_objmark_size", dlvr::ObjMarkSizeDeg, 0.5f, 5.0f, "Objective markers in the world: size", "VR Comfort",
+            "trace 20261210_1600. How big the objective icon looks, in degrees of your view - the same at any distance. "
+            "Takes effect at once."),
+    // the enemy visibility markers at depth (trace 20261210_1820): no switch (D-442's precedent); the size shapes it. group "VR
+    // Comfort" = BETA keeps the text; the HUD tab draws it in its own section (overlay.cpp DrawHudTab)
+    S_FLOAT("ui_vismark_size", dlvr::VisMarkSizeDeg, 0.5f, 5.0f, "Enemy markers in the world: size", "VR Comfort",
+            "trace 20261210_1820. How big the marker over an enemy that is noticing you looks, in degrees of your view - the same at any "
+            "distance. Takes effect at once."),
     S_BOOL("body_grab", dlvr::BodyGrab, "Grab bodies by hand", "Controller Bindings",
            "Squeeze a grip with your hand on a dead body away from its torso - an arm, a leg, the "
            "head - and that part follows your hand while the rest drags behind. On the torso, a still hand loots as before; "
@@ -8535,7 +8571,9 @@ bool AcquireIfNeeded(SwapChain* c)
 SRWLOCK       g_sdQLock = SRWLOCK_INIT;
 volatile LONG g_sdAcq = 0, g_sdAcqFail = 0, g_sdRepeat = 0, g_sdCap = 0, g_sdRelHeld2 = 0, g_sdRelHeld1 = 0, g_sdRelNone = 0;
 volatile LONG g_sdSwitchOn = 0, g_sdSwitchOff = 0;
-bool          g_sdFaultLatched = false;   // a runtime error left the mode; set until submit_drawn_image is unticked
+// A runtime error left the mode: back on the old path for sdretry::kCooldownSubmits submits, then the switch-on tries again; the
+// kMaxFaults-th error stays off until submit_drawn_image is unticked (trace 20261211_1745_sd_fault_reenter). Render thread only.
+::dlvr::sdretry::State g_sdRetry;
 volatile LONG g_sdWaitMaxUs = 0;
 
 // The hand-out (ovr_GetTextureSwapChainCurrentIndex) of a chain in sdMode: a NEW image when nothing is held or a commit
@@ -8630,7 +8668,6 @@ void SdWaitNext(SwapChain* c, bool afterEnd)
     } else {
         LOG("[DLVR-LOCAL] v2 wait failed afterEnd=%d held=%d front=%u successful=%u",
             afterEnd ? 1 : 0, c->nq, c->q[0], c->sdCompletedWaits);
-        c->sdWaitOrderFault = g_runtimeIsVdxr && result == XR_ERROR_CALL_ORDER_INVALID;
         c->sdFault = true;
     }
 }
@@ -8696,25 +8733,24 @@ ID3D11Texture2D* SdShownTexture(SwapChain* c)
 }
 
 // Drain the queue on leaving sdMode. Only a clean drain permits a retry.
-bool SdRelease(SwapChain* c, bool all)
+int SdRelease(SwapChain* c, bool all)
 {
     AcquireSRWLockExclusive(&g_sdQLock);
-    bool clean = true;
+    const int before = c->nq;
     const int n = all ? c->nq : (c->nq > 0 ? 1 : 0);
     for (int i = 0; i < n; ++i) {
         SdWaitFrontIfNeeded(c);   // 7a59e640 released an UNWAITED second image here at the switch-off: refused (-37), so VDXR kept it
                                   // and every later old-path release was one image off (Jay, block 3: "ghosted/doubled on everything")
         XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
         ::dlvr::loadscreen::CaptureBeforeRelease(c->handle, c->q[0] < c->images.size() ? c->images[c->q[0]].texture : nullptr);
-        if (!c->qWaited[0]) { clean = false; }
-        if (!XrOk(xrReleaseSwapchainImage_(c->handle, &ri), "xrReleaseSwapchainImage (submit_drawn_image)")) { clean = false; }
+        XrOk(xrReleaseSwapchainImage_(c->handle, &ri), "xrReleaseSwapchainImage (submit_drawn_image)");
         for (int k = 1; k < c->nq; ++k) { c->q[k - 1] = c->q[k]; c->qWaited[k - 1] = c->qWaited[k]; }
         --c->nq;
     }
     if (c->nq > 0) { c->index = c->q[0]; }
     c->acquired = c->nq > 0;
     ReleaseSRWLockExclusive(&g_sdQLock);
-    return clean;
+    return before;
 }
 
 // [SUBDRAWN] 5 s tallies (cumulative; the wait max is per window). Behind diag_periodic_logs since 2026-10-07 (they rode
@@ -11263,37 +11299,25 @@ ovr_SubmitFrame(ovrSession session, long long frameIndex,
                 c->relSubmit = s_sdSubmit;
                 if (!SubmitDrawnImage || c->sdFault) {   // switched OFF, or a runtime call failed: release everything held
                     const bool fault = c->sdFault;
-                    const bool clean = SdRelease(c, true);
-                    // Retry once after a clean drain and 120 legacy submits. Never loop on a persistent error.
-                    const bool retry = fault && SubmitDrawnImage && clean && c->sdWaitOrderFault && !c->sdRetryUsed;
-                    c->sdWaitOrderFault = false;
-                    c->sdCheckAt = 0;
-                    if (retry) {
-                        c->sdRetryUsed = true;
-                        c->sdRetryAt = s_sdSubmit + 120;
-                        LOG("[DLVR-LOCAL] VDXR -37, queue drained, retry at submit %lld", c->sdRetryAt);
-                    }
+                    SdRelease(c, true);
                     AcquireSRWLockExclusive(&g_sdQLock);
                     c->sdMode = false;
                     c->sdFault = false;
                     c->commitSinceAcquire = false;
                     ReleaseSRWLockExclusive(&g_sdQLock);
                     InterlockedIncrement(&g_sdSwitchOff);
-                    if (fault) { g_sdFaultLatched = true; }
+                    if (fault) { ::dlvr::sdretry::OnFault(g_sdRetry, s_sdSubmit); }
+                    const bool latched = fault && ::dlvr::sdretry::Latched(g_sdRetry);
                     LOG("[SUBDRAWN] submit_drawn_image %s at submit %lld - every held image released, the chain is back on "
-                        "the old path (release at commit / submit)%s", fault ? "*** LEFT ON A RUNTIME ERROR ***" : "switched OFF",
-                        s_sdSubmit, retry ? ". One recovery scheduled." : fault ? ". The XrResult is logged just above. It stays on the old path until "
-                        "submit_drawn_image is unticked and ticked again." : "");
+                        "the old path (release at commit / submit)%s%d of %d%s", fault ? "*** LEFT ON A RUNTIME ERROR ***" : "switched OFF",
+                        s_sdSubmit, fault ? ". The XrResult is logged just above. Runtime error " : " (runtime errors so far ",
+                        g_sdRetry.faults, ::dlvr::sdretry::kMaxFaults,
+                        !fault ? ")" : (latched ? " - the cap: it stays on the old path until submit_drawn_image is unticked and "
+                                                  "ticked again"
+                                                : " - it tries again after the old path's cooldown (the next switch-on line)"));
                 } else {
                     const int held = SdReleaseDrawn(c);
-                    if (c->sdPendingWait) { waitAfterEnd[e] = c; }
-                    if (c->sdCheckAt && s_sdSubmit >= c->sdCheckAt && !c->sdFault) {
-                        LOG("[DLVR-LOCAL] pairing still active at submit %lld after retry", s_sdSubmit);
-                        c->sdCheckAt = 0;
-                    }
-                    if (::dlvr::DiagPeriodicLogs) {
-                        InterlockedIncrement(held >= 2 ? &g_sdRelHeld2 : (held == 1 ? &g_sdRelHeld1 : &g_sdRelNone));
-                    }
+                    InterlockedIncrement(held >= 2 ? &g_sdRelHeld2 : (held == 1 ? &g_sdRelHeld1 : &g_sdRelNone));
                 }
             } else if (!c->sdMode) {
                 // Release before xrEndFrame. With a shared texture both eyes map to
@@ -11302,22 +11326,12 @@ ovr_SubmitFrame(ovrSession session, long long frameIndex,
                     XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
                     ::dlvr::loadscreen::CaptureBeforeRelease(c->handle,
                                                              c->index < c->images.size() ? c->images[c->index].texture : nullptr);
-                    const XrResult released = xrReleaseSwapchainImage_(c->handle, &ri);
-                    if (c->sdRetryAt && XR_FAILED(released)) {
-                        c->sdRetryAt = 0;
-                        LOG("[DLVR-LOCAL] retry cancelled, legacy release failed %d", static_cast<int>(released));
-                    }
+                    xrReleaseSwapchainImage_(c->handle, &ri);
                     c->acquired = false;
                 }
-                if (!SubmitDrawnImage) { c->sdRetryAt = 0; }
-                if (c->sdRetryAt && s_sdSubmit >= c->sdRetryAt) {
-                    c->sdRetryAt = 0;
-                    g_sdFaultLatched = false;
-                    c->sdCheckAt = s_sdSubmit + 300;
-                    LOG("[DLVR-LOCAL] rearming image pairing at submit %lld", s_sdSubmit);
-                }
-                if (!SubmitDrawnImage) { g_sdFaultLatched = false; }   // unticked: a later tick may try again
-                if (SubmitDrawnImage && !g_sdFaultLatched) {   // switched ON (or first submit with it on): nothing held; start
+                if (!SubmitDrawnImage) { ::dlvr::sdretry::Reset(g_sdRetry); }   // unticked: a later tick starts afresh
+                // switched ON (or first submit with it on, or the cooldown after a runtime error ran out): nothing held; start
+                if (SubmitDrawnImage && ::dlvr::sdretry::MayStart(g_sdRetry, s_sdSubmit)) {
                     AcquireSRWLockExclusive(&g_sdQLock);
                     c->sdMode = true;
                     c->nq = 0;
@@ -11327,9 +11341,12 @@ ovr_SubmitFrame(ovrSession session, long long frameIndex,
                     ReleaseSRWLockExclusive(&g_sdQLock);
                     InterlockedIncrement(&g_sdSwitchOn);
                     // [PROBE: SUBDRAWN] gate=submit_drawn_image (switch lines unconditional; 5 s tallies with diag_swap_order)  site=HEADSET  log-only=no
+                    const long long since = ::dlvr::sdretry::SinceFault(g_sdRetry, s_sdSubmit);
                     LOG("[SUBDRAWN] submit_drawn_image switched ON at submit %lld for chain %p (%zu images) - from the next "
                         "hand-out each submit releases the image its frame drew (the oldest held). The first frame after "
-                        "the switch still shows the old pairing once.", s_sdSubmit, static_cast<void*>(c), c->images.size());
+                        "the switch still shows the old pairing once.%s (runtime errors so far %d, %lld submits on the old path "
+                        "since the last; -1 = none)", s_sdSubmit, static_cast<void*>(c), c->images.size(),
+                        since >= 0 ? " RE-ENTERED after a runtime error." : "", g_sdRetry.faults, since);
                 }
             }
             c->deferPending = false;
@@ -13727,9 +13744,19 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     dlvr::HeadFollowStatusTick();   // comfort_body_follows_head by name, once per status change (rig off included)
     float wheelX = 0.0f, wheelY = 0.0f;
     const bool wheelOwnsStick = !gameMenu && dlvr::HolsterWheelStick(wheelX, wheelY);   // last poll's wheel (no turn while choosing)
+    // trace 20261210_2050 (boneblend camyaw::poleview): on the game's own pipe / pole hold in SMOOTH mode the right stick X is centred
+    // for the game (its look turn moves the facing, and the facing moves you round the pipe) and handed to the camyaw hook, which turns
+    // the view only. Snap mode keeps SnapTurnFilter (it centres and queues; the hook takes the snaps on the hold). 0 is published in a
+    // game menu, the mod menu or the calibration screen. COST per poll: one interlocked read + one write.
+    float poleRx = 0.0f;
+    bool poleCentred = false;
     if (g_vrTurn && !wheelOwnsStick) {
         float rx = 0.0f, ry = 0.0f;
-        if (dlvr::GetControllerStick(dlvr::kRightHand, rx, ry) && (gameMenu ? MenuPassSnap(rx) : !SnapTurnFilter(p, rx))) {
+        if (!gameMenu && dlvr::ComfortTurnMode != 1 && dlvr::PoleViewActive()) {
+            if (dlvr::GetControllerStick(dlvr::kRightHand, rx, ry)) { poleRx = rx; }
+            p[0x06] = 128;   // centred - the same byte stickToByte(0.0f) produces
+            poleCentred = true;
+        } else if (dlvr::GetControllerStick(dlvr::kRightHand, rx, ry) && (gameMenu ? MenuPassSnap(rx) : !SnapTurnFilter(p, rx))) {
             p[0x06] = stickToByte(rx);
             // Right stick Y (pitch) deliberately left untouched - out of
             // scope for this feature, see block_pad_pitch for that axis.
@@ -13739,6 +13766,7 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
             }
         }
     }
+    dlvr::PoleViewStick((dlvr::OverlayVisible() || dlvr::CalibScreenActive()) ? 0.0f : poleRx, poleCentred);
     // Right stick Y (Controls tab, plan 2026-10-28-controls-rebind Task 5; Jay: "Yes, go ahead" on G3): forwarded so a user can
     // bind actions to right stick up / down. Before this it never reached the game (123,388 archived heartbeats: RY 128 raw AND
     // injected). ONLY with this build's Data3 (AfwData3Allowed = the bootstrap's verdict OURS): its template leaves Look up / down
@@ -13981,7 +14009,10 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     // Hip yield (spec 2026-10-26 §2.4): a hip press waiting for the severed-limb reading withholds R1 / L1 (the return) but does NOT
     // own the grip, so LootPoll below sees the press too - it is handed the OWNS flags, not the withhold.
     bool holsterOwnsR = false;
-    const bool holsterSuppressR1 = dlvr::HolsterPoll(g_vrGrip, holsterDpadRight, holsterDpadLeft, holsterOwnsR, gameMenu);
+    // F5b stage 3 (trace 20261212_1240): while a gun is wielded LEFT the two polls read each other's hand; their results are handed to
+    // the hand that pressed after HolsterLeftPoll. Read ONCE, before both. COST: one load.
+    const bool holsterSidesSwapped = dlvr::HolstersFlipped();
+    bool holsterSuppressR1 = dlvr::HolsterPoll(g_vrGrip, holsterDpadRight, holsterDpadLeft, holsterOwnsR, gameMenu);
     // Selection wheels (plan 2026-10-27 Task 3): while a wheel is open (or confirming) it owns the RIGHT stick - full deflection
     // toward the slot to steer the game's cursor to; up = stickToByte(-y), the convention vr_move's p[0x05] uses. After the turn
     // block, so it overwrites this poll's turn byte; the turn block also skips while a wheel owns the stick. COST: two volatile reads.
@@ -14013,7 +14044,12 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     bool holsterDpadDown = false;
     bool holsterDpadUp = false;
     bool holsterOwnsL = false;
-    const bool holsterSuppressL1 = dlvr::HolsterLeftPoll(g_vrGrip, holsterDpadDown, holsterDpadUp, holsterOwnsL);
+    bool holsterSuppressL1 = dlvr::HolsterLeftPoll(g_vrGrip, holsterDpadDown, holsterDpadUp, holsterOwnsL);
+    if (holsterSidesSwapped) {
+        std::swap(holsterSuppressR1, holsterSuppressL1);
+        std::swap(holsterOwnsR, holsterOwnsL);
+    }
+    dlvr::HolsterFlipPoll();   // the next poll's sides
     if (gameMenu && (holsterDpadDown || holsterDpadUp)) { ++g_mp.holsterTap; }
     if (holsterDpadDown && !gameMenu) {
         *reinterpret_cast<uint32_t*>(p) |= 0x40u;
@@ -14031,8 +14067,9 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     // Rifle plan Task 5 (Task 0 U-d): moved BEFORE TwoHandPoll so the press the reload owns (decided once, at its edge, in
     // ReloadPadPoll) is never also a two-handed grab - one press at a rifle's mag could start both. After a reload the two-handed
     // grip returns only on a NEW press at the front grip (no automatic re-grip).
-    bool reloadSuppressL1 = false;
-    dlvr::ReloadPadPoll(g_vrGrip, reloadSuppressL1);
+    // F5b stage 3 (trace 20261212_1500): reloadSuppressR1 = the same for the RIGHT grip while the right hand reloads a gun wielded LEFT.
+    bool reloadSuppressL1 = false, reloadSuppressR1 = false;
+    dlvr::ReloadPadPoll(g_vrGrip, reloadSuppressL1, reloadSuppressR1);
     // Two-handed grip (SPEC-TWO-HANDED-GRIP-2026-10-09): true while the left hand holds a two-handed firearm - that
     // left grip press is the grab, not L1. AFTER the left holsters, so a press a holster took is never also a grab.
     // rig_two_hand_grip=0 -> false.
@@ -14040,8 +14077,15 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     //      two-handed grab (the machine's holsterBusy refusal at the press edge, twohand_logic.h Machine::Update) - without it one
     //      press at a rifle's mag starts the reload AND the two-handed hold (Task 0 U-d). COST: two bool ors per poll.
     // Fix round 1: reloadSuppressL1 also goes in alone, only so the PRESS line names the reload as the owner (not a holster).
-    const bool twoHandSuppressL1 =
-        dlvr::TwoHandPoll(g_vrGrip, dlvr::reload::TwoHandPressRefused(holsterSuppressL1, reloadSuppressL1), reloadSuppressL1);
+    // F5b stage 2 (trace 20261212_1030): a gun wielded LEFT is supported by the RIGHT hand - its grip press is the grab, so the RIGHT
+    // holsters own a press first and R1 is the button withheld (stage 3: a press the right hand's reload owns is refused the same way). COST: one load.
+    const bool thSR = dlvr::TwoHandSupportRight();
+    const bool twoHandHolds = dlvr::TwoHandPoll(
+        g_vrGrip, thSR ? dlvr::reload::TwoHandPressRefused(holsterSuppressR1, reloadSuppressR1)
+                       : dlvr::reload::TwoHandPressRefused(holsterSuppressL1, reloadSuppressL1),
+        thSR ? reloadSuppressR1 : reloadSuppressL1);
+    const bool twoHandSuppressL1 = !thSR && twoHandHolds;
+    const bool twoHandSuppressR1 = thSR && twoHandHolds;
     // Loot by hand (spec 2026-10-23-loot-by-hand-design): AFTER the holsters and the two-handed hold, which own the grip first. A
     // grip held on a body (settling / searching / dragging) is the loot or the grab, not L1 / R1. loot_by_hand=0 AND body_grab=0 ->
     // both false at one bool test (untangle 2026-12-04, trace 20261204_1405: the machine runs for body grab alone too).
@@ -14057,9 +14101,10 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     bool lidSuppressL1 = false, lidSuppressR1 = false;
     dlvr::LidHandPoll(g_vrGrip,
         holsterOwnsL || twoHandSuppressL1 || reloadSuppressL1 || (physicalGripMask & (1u << dlvr::kLeftHand)),
-        holsterOwnsR || (physicalGripMask & (1u << dlvr::kRightHand)), lidSuppressL1, lidSuppressR1);
+        holsterOwnsR || twoHandSuppressR1 || reloadSuppressR1 || (physicalGripMask & (1u << dlvr::kRightHand)), lidSuppressL1, lidSuppressR1);
     bool lootSuppressL1 = false, lootSuppressR1 = false;
-    dlvr::LootPoll(g_vrGrip, holsterOwnsL || twoHandSuppressL1 || reloadSuppressL1 || lidSuppressL1, holsterOwnsR || lidSuppressR1,
+    dlvr::LootPoll(g_vrGrip, holsterOwnsL || twoHandSuppressL1 || reloadSuppressL1 || lidSuppressL1,
+                   holsterOwnsR || twoHandSuppressR1 || reloadSuppressR1 || lidSuppressR1,
                    lootSuppressL1, lootSuppressR1);
     // Physical breakout (plan 2026-10-24-physical-breakout Task 3): the shove detector only - it withholds and injects nothing;
     // the game call happens on the game thread (HookTail -> BreakoutTick). breakout_physical=0 -> one bool test.
@@ -14074,7 +14119,7 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     bool pgSuppressL1 = false, pgSuppressR1 = false;
     // (+ reloadSuppressL1: the manual reload's press is never an enemy grab - the arbitration marker at LootPoll above. One bool or.)
     dlvr::PushGrabPoll(g_vrGrip, holsterOwnsL || twoHandSuppressL1 || lootSuppressL1 || reloadSuppressL1 || lidSuppressL1,
-                       holsterOwnsR || lootSuppressR1 || camoSuppressR1 || lidSuppressR1,
+                       holsterOwnsR || twoHandSuppressR1 || lootSuppressR1 || reloadSuppressR1 || camoSuppressR1 || lidSuppressR1,
                        pgSuppressL1, pgSuppressR1);
     // An early squeeze can wait briefly for a falling/jumping ledge contact, but only after
     // every contextual consumer has had its opportunity to own this exact press.
@@ -14086,14 +14131,45 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     const unsigned contextualGripMask = containerGripMask | verticalClimb.consumed |
         ((holsterSuppressL1 || twoHandSuppressL1 || lidSuppressL1 || (lootSuppressL1 && !(lootWaitingMask & 1u)) || reloadSuppressL1 || pgSuppressL1 ||
           dlvr::ReloadWithholdsL1()) ? 1u : 0u) |
-        ((holsterSuppressR1 || lidSuppressR1 || (lootSuppressR1 && !(lootWaitingMask & 2u)) || camoSuppressR1 || pgSuppressR1) ? 2u : 0u);
+        ((holsterSuppressR1 || twoHandSuppressR1 || lidSuppressR1 || (lootSuppressR1 && !(lootWaitingMask & 2u)) || reloadSuppressR1 || camoSuppressR1 || pgSuppressR1) ? 2u : 0u);
     dlvr::ClimbPadFinalize(contextualGripMask, lootWaitingMask);
+    // Grip throw (plan 2026-12-11-weapon-throw-catch Task 4, trace 20261211_1215_gripthrow_arm): AFTER every right-grip consumer has
+    // polled, name the first owner of the right grip from what this poll already computed; GripThrowPressPoll decides each press
+    // once (free = no owner at its start, after loot's limb query has decided it) for the melee throw machine on the game thread.
+    // Writes no pad byte and no mask - R1 is LEFT TO THE GAME (Jay 2026-12-11). weapon_throw_grip=0 -> returns at its first line.
+    // COST: up to 5 cheap queries (volatile / plain loads) + one squeeze read per poll.
+    if (dlvr::WeaponThrowGrip) {
+        // step 2 W5 (trace 20261211_1530): the WEAPON hand's grip and its owners - the LEFT grip's (the L1 set) while hand 0's weapon is
+        // drawn in the left hand. COST: one load.
+        const bool gtLeft = dlvr::WeaponHandLeft();
+        const unsigned rBit = 1u << (gtLeft ? dlvr::kLeftHand : dlvr::kRightHand);
+        const unsigned waitBit = gtLeft ? 1u : 2u;
+        int gtOwner = dlvr::kGripOwnerNone;
+        if (physicalBlocked) { gtOwner = dlvr::kGripOwnerBlocked; }
+        else if (physicalGripMask & rBit) { gtOwner = dlvr::kGripOwnerClimb; }
+        else if (gtLeft ? (holsterSuppressL1 || holsterOwnsL) : (holsterSuppressR1 || holsterOwnsR)) { gtOwner = dlvr::kGripOwnerHolster; }
+        else if ((containerGripMask & rBit) || (gtLeft ? lidSuppressL1 : lidSuppressR1)) { gtOwner = dlvr::kGripOwnerLidZone; }
+        else if ((gtLeft ? lootSuppressL1 : lootSuppressR1) && !(lootWaitingMask & waitBit)) { gtOwner = dlvr::kGripOwnerLoot; }
+        else if (!gtLeft && camoSuppressR1) { gtOwner = dlvr::kGripOwnerCamo; }
+        else if (gtLeft ? pgSuppressL1 : pgSuppressR1) { gtOwner = dlvr::kGripOwnerPushGrab; }
+        // review N2 (trace 20261213_1700): the right hand's reload grip held over a left wield's end is an owner too - else the poll, now on the
+        // right grip, reads it as a new FREE press (a throw at the let-go)
+        else if (gtLeft ? (twoHandSuppressL1 || reloadSuppressL1) : reloadSuppressR1) { gtOwner = dlvr::kGripOwnerTwoHand; }
+        else if (dlvr::LidHandCarrying(gtLeft ? 1 : 0)) { gtOwner = dlvr::kGripOwnerCarried; }
+        else if (!gtLeft && dlvr::TwoHandGrippingMelee()) { gtOwner = dlvr::kGripOwnerTwoHand; }
+        else if (dlvr::BodyGrabHandActive(gtLeft ? 0 : 1)) { gtOwner = dlvr::kGripOwnerBody; }
+        else if (dlvr::wristquad::Placing()) { gtOwner = dlvr::kGripOwnerWristPlace; }
+        else if (dlvr::HolsterPlacing()) { gtOwner = dlvr::kGripOwnerHolsterPlace; }
+        float gtSq = 0.0f;
+        const bool gtOk = dlvr::GetControllerSqueeze(gtLeft ? dlvr::kLeftHand : dlvr::kRightHand, gtSq);   // inside the climbing scope: an owned hand reads 0
+        dlvr::GripThrowPressPoll(gtOk, gtSq, gtOwner, (lootWaitingMask & waitBit) != 0);
+    }
     // (Manual reload's ReloadPadPoll runs ABOVE, before TwoHandPoll - rifle plan Task 5.)
     // In an in-game menu the grips are plain L1 / R1 (game-menu pass-through, B) - a withhold that would have applied is counted.
     if (gameMenu && (holsterSuppressL1 || twoHandSuppressL1 || lootSuppressL1 || pgSuppressL1 || reloadSuppressL1 || lidSuppressL1)) {
         ++g_mp.supL1;
     }
-    if (gameMenu && (holsterSuppressR1 || lootSuppressR1 || camoSuppressR1 || pgSuppressR1 || lidSuppressR1)) { ++g_mp.supR1; }
+    if (gameMenu && (holsterSuppressR1 || twoHandSuppressR1 || lootSuppressR1 || camoSuppressR1 || pgSuppressR1 || reloadSuppressR1 || lidSuppressR1)) { ++g_mp.supR1; }
     if (g_vrGrip) {
         constexpr float kGripThreshold = 0.5f;
         // Inventory tabs use the original bumpers even when a gameplay handler owns the grip.
@@ -14110,7 +14186,8 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
         }
         if (readSqueeze(dlvr::kRightHand, squeezeR) &&
             squeezeR >= kGripThreshold &&
-            (gameMenu || (!holsterSuppressR1 && !lootSuppressR1 && !camoSuppressR1 && !pgSuppressR1 && !lidSuppressR1))) {
+            (gameMenu || (!holsterSuppressR1 && !twoHandSuppressR1 && !lootSuppressR1 && !camoSuppressR1 && !pgSuppressR1 && !reloadSuppressR1 &&
+                          !lidSuppressR1))) {
             *buttons |= 0x800u;  // R1
             anyGripPressed = true;
         }
@@ -14121,17 +14198,27 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
         }
     }
 
+    // F5b stage 1 Task 5 (trace 20261211_1930): both triggers read ONCE here; the swap latch (left GUN: the left trigger fires, the right
+    // is the grapple / quick throw) is stepped on them BEFORE either byte is written, so both bytes of this poll agree. The left trigger's
+    // deadzone stays with the PHYSICAL left trigger (its rest noise), whichever byte it feeds. COST: the same two reads as before + one
+    // Step + one load.
+    float trigRawL = 0.0f, trigRawR = 0.0f;
+    const bool trigOkL = dlvr::GetControllerTrigger(dlvr::kLeftHand, trigRawL);
+    const bool trigOkR = dlvr::GetControllerTrigger(dlvr::kRightHand, trigRawR);
+    if (trigOkL && g_vrLeftTriggerDeadzone > 0.0f) {
+        // vr_left_trigger_deadzone: at or below it = 0, above it rescaled so 1.0 still reads 255.
+        const float dz = g_vrLeftTriggerDeadzone;
+        trigRawL = trigRawL <= dz ? 0.0f : (trigRawL - dz) / (1.0f - dz);
+    }
+    dlvr::TrigSwapPoll(gameMenu, trigOkL, trigRawL, trigOkR, trigRawR);
+    const bool trigSwapped = dlvr::TriggersSwapped();
     // Left trigger, 2026-09-03 - Sony's L2 analog byte (+0x08), the same
     // offset-and-scale-then-max() technique already confirmed correct for
     // R2/vr_trigger_fire below, just the other hand and the other trigger.
     if (g_vrLeftTrigger) {
-        float trigL = 0.0f;
-        if (dlvr::GetControllerTrigger(dlvr::kLeftHand, trigL)) {
-            // vr_left_trigger_deadzone: at or below it = 0, above it rescaled so 1.0 still reads 255.
-            const float dz = g_vrLeftTriggerDeadzone;
-            if (dz > 0.0f) {
-                trigL = trigL <= dz ? 0.0f : (trigL - dz) / (1.0f - dz);
-            }
+        // F5b: L2's source - the RIGHT trigger while swapped
+        float trigL = trigSwapped ? trigRawR : trigRawL;
+        if (trigSwapped ? trigOkR : trigOkL) {
             const unsigned char synth = static_cast<unsigned char>(
                 trigL <= 0.0f ? 0 : (trigL >= 1.0f ? 255 : trigL * 255.0f));
             unsigned char& l2 = p[0x08];
@@ -14148,8 +14235,9 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     }
 
     if (g_vrTriggerFire) {
-        float trig = 0.0f;
-        if (dlvr::GetControllerTrigger(dlvr::kRightHand, trig)) {
+        // F5b: R2's source - the LEFT trigger (through its deadzone) while swapped
+        float trig = trigSwapped ? trigRawL : trigRawR;
+        if (trigSwapped ? trigOkL : trigOkR) {
             const unsigned char synth = static_cast<unsigned char>(
                 trig <= 0.0f ? 0 : (trig >= 1.0f ? 255 : trig * 255.0f));
             unsigned char& r2 = p[0x09];
@@ -14194,7 +14282,8 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     // Body grab (plan 2026-10-23-body-grab Task 4): a hand holding a body sends no trigger - R2 for the right, L2 for the left. AFTER
     // every rule above (the byte is final), BEFORE the mod-menu block. L2 stays while the throwable decision holds it (INV-566: L2
     // dropping in throw state 2 THROWS) - throwable.cpp cancels that hold itself when a hand grabs. COST: two volatile loads.
-    if (dlvr::BodyGrabHandActive(1)) {
+    // F5b Task 5 (trace 20261211_1930): each zero keys on the hand whose trigger feeds that byte (swapped: the LEFT feeds R2). One load.
+    if (dlvr::BodyGrabHandActive(trigSwapped ? 0 : 1)) {
         p[0x09] = 0;
     }
     // Manual reload (reload.cpp Task 5): the held pistol does not fire while a reload step is live (spec goal 8). Same place in the
@@ -14211,10 +14300,11 @@ extern "C" __declspec(dllexport) void dlvr_FilterScePad(void* pData)
     // Carry (trace 20261121_1450, Jay WH1: "guns were still able to shoot and they shouldn't be able to" -> "Right hand only"): while
     // lidhand's RIGHT hand (side 0) carries an item - a lid container item or a world item, take to release - the game reads R2 = 0.
     // Same place as the three above. lid_by_hand=0 -> LidHandCarrying false. COST: one bool test + one volatile load.
-    if (dlvr::LidHandCarrying(0)) {
+    // F5b Task 5: the GUN hand's side carrying (the left, side 1, while swapped - never in practice: the gun hand takes nothing, W7).
+    if (dlvr::LidHandCarrying(trigSwapped ? 1 : 0)) {
         p[0x09] = 0;
     }
-    if (dlvr::BodyGrabHandActive(0) && !dlvr::ThrowableHoldsL2()) {
+    if (dlvr::BodyGrabHandActive(trigSwapped ? 1 : 0) && !dlvr::ThrowableHoldsL2()) {
         p[0x08] = 0;
     }
     // grapple_rope_swing (trace 20261202_1330): RT withheld while a rope holds (it is the pull); LT held back while the throw waits for a

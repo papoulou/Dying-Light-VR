@@ -19,12 +19,16 @@ static void match_is_ours()
 }
 static void case_is_ignored()
 {
-    CHECK(Data3Verdict(true, "6CEF73ECB9EF974375BF6304F334E6AC") == kData3Ours);
+    CHECK(Data3Verdict(true, "4605986ABCC37F8F57EC41DCAC4DB899") == kData3Ours);
 }
 static void other_md5_is_not_ours()
 {
     CHECK(Data3Verdict(true, "00000000000000000000000000000000") == kData3NotOurs);
-    CHECK(Data3Verdict(true, "6cef73ecb9ef974375bf6304f334e6a") == kData3NotOurs);   // one hex digit short
+    CHECK(Data3Verdict(true, "b546fa2a6010271551adc98929f5085") == kData3NotOurs);   // one hex digit short
+    CHECK(Data3Verdict(true, "bb4bf4c2d49ecd761bdf11a0077cd112") == kData3NotOurs);  // the previous pin (tutorial popup + PRSZM test, 12-13; trace 20261213_2030)
+    CHECK(Data3Verdict(true, "d3b4b111b181e21c9bbed972f3305cfc") == kData3NotOurs);  // the previous pin (PRSZM test, 12-09; trace 20261213_1950)
+    CHECK(Data3Verdict(true, "a1c9e41f541bce1cc833f6fc983c2a6d") == kData3NotOurs);  // the previous pin (AFW storm-flash, 12-07; trace 20261209_1730)
+    CHECK(Data3Verdict(true, "6cef73ecb9ef974375bf6304f334e6ac") == kData3NotOurs);  // the previous pin (1.1, 12-06; trace 20261207_1105)
     CHECK(Data3Verdict(true, "5eb35bd8c784e14a711474bc2c53fa4a") == kData3NotOurs);  // the previous pin (GORE1 test pak, 12-06; trace 20261206_1608)
     CHECK(Data3Verdict(true, "e17c42db5f683516bc2ca336ce4cb611") == kData3NotOurs);  // the previous pin (Better DL port, 12-06; trace 20261206_1552)
     CHECK(Data3Verdict(true, "b887906f7304e7a8cf95a18ea9dcbf66") == kData3NotOurs);  // the previous pin (weather at any hour, 12-06; trace 20261206_1419)

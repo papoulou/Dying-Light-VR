@@ -38,13 +38,22 @@
 // The Epic (EGL) build: the GameDI global and the walk vtable are on tools/egl_allowlist.tsv (family 10) and translated here; the
 // pre-step detour address is handed over as the Steam rva - InstallSingleGameDetour translates it itself (buildrva::Abs), so it must
 // not be translated twice. The DEV tree has no buildrva.h: Steam rvas only (any other build refuses by name at the vtable check).
+// Fix 1 (RSCAM) on Epic (trace 20261213_1750_epic_six_port): the getter, C08100's call site and its return address are on the allowlist
+// (family 16); COculusHelper's slot 4 is .rdata with no code reference, so on Epic it is found by the class's RTTI (once).
 #if __has_include("../common/buildrva.h")
 #include "../common/buildrva.h"
+#include "rtti_vtable.h"      // RttiFindVtable - the Epic build's COculusHelper vtable
 #define DLVR_RS_GD(rva) ::dlvr::buildrva::Gd(rva)
 #define DLVR_RS_EN(rva) ::dlvr::buildrva::Eng(rva)
+#define DLVR_RS_ENGINE_IS_EGL() (::dlvr::buildrva::ModuleBuild(::dlvr::buildrva::kEngine) == ::dlvr::buildrva::kEgl)
+#define DLVR_RS_ENGINE_BUILD() ::dlvr::buildrva::BuildName(::dlvr::buildrva::ModuleBuild(::dlvr::buildrva::kEngine))
+#define DLVR_RS_RTTI_VT(base, name, stage) ::dlvr::RttiFindVtable(base, name, 0, stage)
 #else
 #define DLVR_RS_GD(rva) (rva)
 #define DLVR_RS_EN(rva) (rva)
+#define DLVR_RS_ENGINE_IS_EGL() false
+#define DLVR_RS_ENGINE_BUILD() "Steam (no buildrva.h)"
+#define DLVR_RS_RTTI_VT(base, name, stage) (static_cast<void>(base), static_cast<void>(name), static_cast<void>(stage), uintptr_t{0})
 #endif
 
 namespace dlvr {
@@ -111,7 +120,8 @@ bool               g_wroteLast = false;
 // rides the body as the engine writes it (extrapolated, after this frame's physics) plus the head C08100 takes from COculusHelper
 // slot 4; the appSpace shift comes from the raw body one step late on the submit thread. RsHeadGetter hands C08100 the head minus
 // the residual: roomscale's share of the body move NOW less what the shift had taken when that head was reported.
-constexpr uintptr_t kHelperSlot4Rva  = 0x863398;   // engine .rdata: COculusHelper vtable slot 4 (the only data ref to +2E6BB0, rc1)
+constexpr uintptr_t kHelperSlot4Rva  = 0x863398;   // engine .rdata: COculusHelper vtable slot 4 (the only data ref to +2E6BB0, rc1) - Steam
+constexpr uintptr_t kHelperSlot4Off  = 4 * 8;      // slot 4 in the vtable: Steam +863378 + 32 = kHelperSlot4Rva; Epic by RTTI (+85EBB8 -> +85EBD8)
 constexpr uintptr_t kHeadGetterRva   = 0x2E6BB0;   // engine: the head-position getter (49 bytes; copies helper+0x218 + 12 x slot)
 constexpr uintptr_t kC08100CallRva   = 0xC0818E;   // gamedll: C08100's `call [r8+20h]` (41 FF 50 20)
 constexpr uintptr_t kC08100RetRva    = 0xC08192;   // gamedll: the instruction after it = the return address the check wants
@@ -190,7 +200,7 @@ bool Resolve()
     g_bind = reinterpret_cast<PhysicsBindFn>(GetProcAddress(en, kPhysicsBindExport));
     g_worldPos = reinterpret_cast<WorldPosFn>(GetProcAddress(en, kWorldPosExport));
     g_v2l = reinterpret_cast<V2LFn>(GetProcAddress(en, kV2LExport));   // fix 1 only - null = fix 1 refuses by name, roomscale unaffected
-    g_c08100Ret = g_gd + kC08100RetRva;
+    g_c08100Ret = g_gd + DLVR_RS_GD(kC08100RetRva);   // +C07632 on Epic (allowlist family 16)
     if (!g_bind || !g_worldPos) {
         g_state = -1;
         // [PROBE: ROOMSCALE] gate=diag_roomscale_probe,roomscale_enable  site=FLAT  log-only=yes
@@ -472,19 +482,30 @@ void InstallGetterOnce()
     const char* why = nullptr;
     uintptr_t slotVal = 0;
     unsigned char call[4] = {};
-    void** const slot = reinterpret_cast<void**>(g_en + kHelperSlot4Rva);
+    // the loaded build's addresses: Steam's constants, or on Epic the allowlist rows + the RTTI vtable (trace 20261213_1750_epic_six_port)
+    uintptr_t slotRva = kHelperSlot4Rva;
+    int rttiStage = -9;   // -9 = not walked (Steam / unknown: the fixed slot); else RttiFindVtable's stage (3 = found)
+    if (DLVR_RS_ENGINE_IS_EGL()) {
+        const uintptr_t vt = DLVR_RS_RTTI_VT(g_en, ".?AVCOculusHelper@@", &rttiStage);   // once: InstallGetterOnce runs once
+        slotRva = vt ? vt - g_en + kHelperSlot4Off : 0;
+    }
+    const uintptr_t getterRva = DLVR_RS_EN(kHeadGetterRva);
+    const uintptr_t callRva = DLVR_RS_GD(kC08100CallRva);
+    void** const slot = reinterpret_cast<void**>(g_en + slotRva);
     if (!g_v2l) {
         why = "the engine does not export IControlObject::VectorWorldToLocal";
-    } else if (!RdQ(reinterpret_cast<uintptr_t>(slot), &slotVal) || slotVal != g_en + kHeadGetterRva) {
-        why = "COculusHelper vtable slot 4 (engine+863398) does not hold engine+2E6BB0 (another engine build?)";
+    } else if (!slotRva) {
+        why = "the EGL build's COculusHelper vtable was not found by RTTI";
+    } else if (!RdQ(reinterpret_cast<uintptr_t>(slot), &slotVal) || slotVal != g_en + getterRva) {
+        why = "COculusHelper vtable slot 4 does not hold the head getter (another engine build?)";
     } else {
         bool callOk = true;
         for (int i = 0; i < 4 && callOk; ++i) {
             unsigned char b = 0;
-            callOk = RdB(g_gd + kC08100CallRva + i, &b) && b == kC08100CallBytes[i];
+            callOk = RdB(g_gd + callRva + i, &b) && b == kC08100CallBytes[i];
             call[i] = b;
         }
-        if (!callOk) { why = "gamedll+C0818E is not C08100's `call [r8+20h]` (41 FF 50 20) (another gamedll build?)"; }
+        if (!callOk) { why = "the gamedll call site is not C08100's `call [r8+20h]` (41 FF 50 20) (another gamedll build?)"; }
     }
     if (!why) {
         DWORD old = 0;
@@ -504,9 +525,13 @@ void InstallGetterOnce()
     }
     InterlockedExchange(&g_getterHook, why ? -1 : 1);
     // [PROBE: RSCAM] gate=roomscale_enable  site=FLAT  log-only=no
-    LOG("[RSCAM] head getter (COculusHelper slot 4, engine+863398 -> was engine+2E6BB0) %s%s%s | corrects only the call returning to "
-        "gamedll+C08192 (C08100); every other caller gets the original value", why ? "REFUSED - " : "LIVE", why ? why : "",
-        why ? " - fix 1 is off this launch, roomscale itself unchanged" : "");
+    LOG("[RSCAM] head getter (COculusHelper slot 4, engine+%zX -> was engine+%zX; %s engine, RTTI stage %d (-9 = not walked); call site "
+        "gamedll+%zX) %s%s%s | "
+        "corrects only the call returning to gamedll+%zX (C08100); every other caller gets the original value",
+        static_cast<size_t>(slotRva), static_cast<size_t>(getterRva),
+        DLVR_RS_ENGINE_BUILD(), rttiStage, static_cast<size_t>(callRva),
+        why ? "REFUSED - " : "LIVE", why ? why : "", why ? " - fix 1 is off this launch, roomscale itself unchanged" : "",
+        static_cast<size_t>(g_c08100Ret - g_gd));
 }
 
 void RsCamWindow()

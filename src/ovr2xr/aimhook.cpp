@@ -17,6 +17,7 @@
 #include "headpose.h"
 #include "rtticam.h"
 #include "twohand.h"      // TwoHandNoteShot - the two-handed grip's per-shot pulse
+#include "weaponcatch.h"  // WeaponHandLeftGun - F5b stage 1: a gun wielded LEFT aims from the left controller (trace 20261211_1930)
 
 #define LOG(...) ::dlvr::LogTo("dlvr_ovr2xr.log", __VA_ARGS__)
 
@@ -877,7 +878,8 @@ void ProcessShootDirHit(float* vec, LONG hitNum, const char* label)
             // comment) - rotation composition is basis-independent as long
             // as that much is shared.
             XrPosef controllerPose, headPose;
-            if (GetControllerPoseSteady(kRightHand, controllerPose) && GetHeadPose(headPose)) {
+            // F5b stage 1 (trace 20261211_1930): the GUN hand's controller - the left while a gun is wielded left. One load.
+            if (GetControllerPoseSteady(WeaponHandLeftGun() ? kLeftHand : kRightHand, controllerPose) && GetHeadPose(headPose)) {
                 // World-space relative rotation, not head-local: original is
                 // a world-space vector, so the delta applied to it has to be
                 // expressed in world-space terms too. controller * head^-1
@@ -1400,7 +1402,8 @@ float AxisAngleDeg(const float* m, int k, const float* dir)
 float AimVsGripDeg()
 {
     XrPosef a, g;
-    if (!GetControllerPose(kRightHand, a) || !GetControllerGripPose(kRightHand, g)) { return -1.0f; }
+    const Hand gh = WeaponHandLeftGun() ? kLeftHand : kRightHand;   // F5b stage 1: the gun hand (trace 20261211_1930)
+    if (!GetControllerPose(gh, a) || !GetControllerGripPose(gh, g)) { return -1.0f; }
     float ax, ay, az, gx, gy, gz;
     RotateVectorByQuat(a.orientation, 0.0f, 0.0f, -1.0f, ax, ay, az);
     RotateVectorByQuat(g.orientation, 0.0f, 0.0f, -1.0f, gx, gy, gz);
@@ -1660,6 +1663,8 @@ void __fastcall BulletInitHook(void* bullet)
         // [LOADBEARING: rig_two_hand_haptic] a player gun shot - pulse both controllers while two-handing. One interlocked
         // read when not gripping; PulseController is one interlocked store (applied on the frame thread, controllers.cpp:715).
         TwoHandNoteShot();
+        // [LOADBEARING: left gun shot hand] a revolver wielded LEFT plays its per-shot hand from now (one interlocked read when none is).
+        GunWieldNoteShot();
         // The REAL barrel: the held gun's own "barrel" element (INV-189 lists it on the ARs), NOT bullet+220, which the
         // game fills from +BCEC80's fallback (body + 1.2 m forward) in VR - INV-277 correction.
         float m[12] = {};

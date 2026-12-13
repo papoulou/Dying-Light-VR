@@ -20,6 +20,7 @@
 #include "throwable.h"      // ThrowableBusy - ruling R24
 #include "lidhand.h"        // LidHandCarrying - no hit while the right hand carries a lid item (trace 20261120_1815)
 #include "climbing.h"       // ClimbOwnsArms - no hit while climbing owns the arms (trace 20261204_1740)
+#include "weaponcatch.h"    // WeaponHandLeft - the left-hand wield's controller (step 2, trace 20261211_1530)
 
 #include <windows.h>
 
@@ -2211,13 +2212,15 @@ swing::Sample SampleGrip(XrPosef& gripOut, XrPosef& headOut, bool& gripOk, bool&
 {
     swing::Sample s{};
     s.tMs = NowMs();
-    gripOk = GetControllerGripPose(kRightHand, gripOut);
+    // step 2 W4 (trace 20261211_1530): the WEAPON hand's controller - the left while hand 0's weapon is drawn in the left. One load.
+    const Hand weaponHand = WeaponHandLeft() ? kLeftHand : kRightHand;
+    gripOk = GetControllerGripPose(weaponHand, gripOut);
     headOk = GetHeadPose(headOut);
     s.poseOk = gripOk && headOk;
     s.p = { gripOut.position.x, gripOut.position.y, gripOut.position.z };
     // Fix 5 (trace 20261119_1735): the right grip for the shoulder-zone exit rule, every sample. COST: one call, two array reads.
     float squeeze = 0.0f;
-    s.gripKnown = GetControllerSqueeze(kRightHand, squeeze) && std::isfinite(squeeze);
+    s.gripKnown = GetControllerSqueeze(weaponHand, squeeze) && std::isfinite(squeeze);
     s.gripDown = s.gripKnown && squeeze >= holster::kGripThreshold;
     if (s.poseOk) {
         // Return-stroke rule: "toward the body" in app space (one atan2 + sin + cos). Left zero without a pose.
@@ -2282,6 +2285,43 @@ void BlSayMesh(const char* name, const char* what)
     LOG("swing: [SWING] blade line: mesh '%s' -> %s", name, what);
 }
 
+// ---- the swing's Holder self-check (trace docs/traces/20261213_1300_left_hand_corr_skip_melee_carry.md; Jay: "That needs to be checked") ----
+// BlFrame's Holder world - the blade line's whole input - against the Holder ItemCtlPlace wrote last for the SAME model (boneblend's stash).
+// 0 mm = the hit line reads our placement, so the weapon's OBJECT (now carried on l_handholder for a left wield) never reaches it.
+// Game thread only. 1.2 (trace 20261213_2130): the FIRST sample's line only - the per-arm tally and its report were cut, so after the
+// first line this returns at once.
+// COST: after the first sample, one volatile read per BlFrame with a blade row; before it, one 14-float seqlock copy + ~40 flops.
+volatile LONG g_hcSaidFirst = 0;
+
+void HolderCheckNote(const void* wm, const float* m)
+{
+    if (g_hcSaidFirst) { return; }
+    float w[12];
+    long long q = 0;
+    if (!ItemPlacedHolderRead(wm, w, &q)) { return; }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const float ageMs = static_cast<float>(static_cast<double>(now.QuadPart - q) * g_qpcToMs);
+    const float dx = m[3] - w[3], dy = m[7] - w[7], dz = m[11] - w[11];
+    const float mm = std::sqrt(dx * dx + dy * dy + dz * dz) * 1000.0f;
+    float tr = 0.0f;   // trace of Rm^T Rw over the normalised basis columns {0,4,8} {1,5,9} {2,6,10}
+    for (int c = 0; c < 3; ++c) {
+        const float a0 = m[c], a1 = m[4 + c], a2 = m[8 + c], b0 = w[c], b1 = w[4 + c], b2 = w[8 + c];
+        const float la = std::sqrt(a0 * a0 + a1 * a1 + a2 * a2), lb = std::sqrt(b0 * b0 + b1 * b1 + b2 * b2);
+        if (la > 1e-6f && lb > 1e-6f) { tr += (a0 * b0 + a1 * b1 + a2 * b2) / (la * lb); }
+    }
+    float cs = (tr - 1.0f) * 0.5f;
+    cs = cs > 1.0f ? 1.0f : (cs < -1.0f ? -1.0f : cs);
+    const float deg = std::acos(cs) * 57.2957795f;
+    const int r = WeaponHandLeft() ? 1 : 0;
+    if (!InterlockedExchange(&g_hcSaidFirst, 1)) {
+        // [PROBE: SWING] gate=melee_swing_mode  site=HEADSET  log-only=yes
+        LOG("swing: [SWING] HOLDER CHECK FIRST (unconditional) - model %p %s: the Holder the blade line reads is %.1f mm / %.2f deg from "
+            "the one our placement wrote %.1f ms earlier. The first sample only (the per-arm tally was cut for 1.2).",
+            wm, r ? "wielded LEFT" : "held right", static_cast<double>(mm), static_cast<double>(deg), static_cast<double>(ageMs));
+    }
+}
+
 // This frame's drawn segment into g_cur.seg (after ReadWorldGripInner, which reset it). COST: one compare + one g_getWorld
 // + ~40 flops per DriverFrame with a melee item in hand; the name / row lookup and 1 g_getId on a weapon-model change only.
 void BlFrame(void* self)
@@ -2319,6 +2359,7 @@ void BlFrame(void* self)
     }
     if (g_blRow < 0 || g_blHold < 0) { ++g_blNoRow; return; }
     const float* m = g_getWorld(wm, g_blHold);
+    if (m) { HolderCheckNote(wm, m); }   // the Holder self-check (trace 20261213_1300) - what this line is built from vs what we placed
     float along = 0.0f;
     // [LOADBEARING: melee_min_reach_m] the primary line's END = max(tip + margin, the hand's along + min reach), spec §7.3.
     if (!m || !bladeline::Segment(m, kBladeRows[g_blRow], g_cur.pos, MeleeHitMarginM, MeleeMinReachM, g_cur.seg.s, g_cur.seg.e,
@@ -2722,7 +2763,7 @@ void DriverFrame(void* self)
     // Redo 4 raise instrument. The flags are read once per non-repeat pose-valid sample (a 32-bit load) for the STATS
     // tally; the path records only while a candidate is open - its first segment is the detector's (prevP_ -> here).
     if (s.poseOk && !st.nonFinite && !st.repeat) {
-        const long gflags = ControllerGripFlags(kRightHand);
+        const long gflags = ControllerGripFlags(WeaponHandLeft() ? kLeftHand : kRightHand);   // step 2 W4: the weapon hand
         if (gflags < 0) {
             ++g_flagsUnknown;
         } else if (!(gflags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT)) {

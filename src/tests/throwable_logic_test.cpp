@@ -917,8 +917,66 @@ static void case27_unsettled_switch_times_out()
     CHECK(s.state == State::Idle);
 }
 
+// Spec 2026-12-10-star-lock-multithrow: the game's lock is kept only within 12 deg of the hand's line.
+static Vec3 AtDeg(double deg, double dist)
+{
+    const double r = deg * 3.14159265358979323846 / 180.0;
+    return Vec3{ static_cast<float>(std::sin(r) * dist), 0.0f, static_cast<float>(std::cos(r) * dist) };
+}
+
+static void case32_lock_angle()
+{
+    const Vec3 o{ 0.0f, 0.0f, 0.0f };
+    const Vec3 fwd{ 0.0f, 0.0f, 1.0f };
+    const Vec3 fwd5{ 0.0f, 0.0f, 5.0f };   // a non-unit direction (the hand's velocity) measures the same
+    CHECK(Near(LockAngleDeg(o, fwd, AtDeg(0.0, 10.0)), 0.0f, 0.01f));
+    CHECK(Near(LockAngleDeg(o, fwd5, AtDeg(30.0, 7.0)), 30.0f, 0.01f));
+    CHECK(Near(LockAngleDeg(o, fwd, AtDeg(180.0, 10.0)), 180.0f, 0.01f));
+    const Vec3 s{ 1.0f, 2.0f, 3.0f };      // the start is subtracted
+    const Vec3 tg{ 1.0f, 2.0f + 4.0f, 3.0f + 4.0f };
+    CHECK(Near(LockAngleDeg(s, fwd, tg), 45.0f, 0.01f));
+    CHECK(LockAngleDeg(o, fwd, o) < 0.0f);                          // a target at the start: degenerate
+    CHECK(LockAngleDeg(o, Vec3{ 0.0f, 0.0f, 0.0f }, AtDeg(0.0, 10.0)) < 0.0f);   // no direction: degenerate
+}
+
+static void case33_keeps_lock()
+{
+    const Vec3 o{ 0.0f, 0.0f, 0.0f };
+    const Vec3 fwd{ 0.0f, 0.0f, 1.0f };
+    CHECK(KeepsLock(LockAngleDeg(o, fwd, AtDeg(0.0, 10.0)), 12.0f));
+    CHECK(KeepsLock(LockAngleDeg(o, fwd, AtDeg(11.9, 10.0)), 12.0f));
+    CHECK(!KeepsLock(LockAngleDeg(o, fwd, AtDeg(12.1, 10.0)), 12.0f));
+    CHECK(!KeepsLock(LockAngleDeg(o, fwd, AtDeg(180.0, 10.0)), 12.0f));
+    CHECK(!KeepsLock(LockAngleDeg(o, fwd, o), 12.0f));             // degenerate (-1) is never kept
+    CHECK(!KeepsLock(-1.0f, 12.0f));
+}
+
+static void case34_multi_release()
+{
+    CHECK(IsMultiRelease(1, 3));
+    CHECK(IsMultiRelease(1, 1));
+    CHECK(!IsMultiRelease(1, 0));   // multi in progress but nothing marked: the game throws one star the normal way
+    CHECK(!IsMultiRelease(0, 3));
+    CHECK(!IsMultiRelease(0, 0));
+}
+
+static void case35_lock_query_only_for_a_throw()
+{
+    Params p;   // stillSpeed 0.05
+    CHECK(!WantsLockQuery(0.0f, p));
+    CHECK(!WantsLockQuery(0.04f, p));
+    CHECK(WantsLockQuery(0.05f, p));
+    CHECK(WantsLockQuery(3.0f, p));
+    p.stillSpeed = 0.2f;
+    CHECK(!WantsLockQuery(0.1f, p));
+}
+
 int main()
 {
+    case32_lock_angle();
+    case33_keeps_lock();
+    case34_multi_release();
+    case35_lock_query_only_for_a_throw();
     case1_nothing_selected();
     case2_lt_away_from_hip_is_withheld();
     case3_lt_in_hip_readies();

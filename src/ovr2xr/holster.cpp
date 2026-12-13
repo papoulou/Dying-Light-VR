@@ -9,6 +9,7 @@
 #include "controllers.h"
 #include "headpose.h"
 #include "holster_logic.h"
+#include "holster_flip.h"      // the sides swapped while a gun is wielded LEFT (F5b stage 3, trace 20261212_1240)
 #include "pivotfit_logic.h"   // the learned pivot (plan 2026-11-20-holster-pivot-posture-rings Task 4)
 #include "ring_logic.h"       // the visible rings (Task 5)
 #include "uipin.h"            // GameMenuOpen / GamePausedForMenu - no ring in a menu (Task 5)
@@ -31,6 +32,7 @@
 #endif
 #include "bodygrab.h"   // BodyGrab / BodyGrabReachM / BodyGrabHitboxMarginM - the hip yield's log line
 #include "looting.h"    // LootYieldAt / LootByHand / LootReachM - the hip yield (spec 2026-10-26 §2.4)
+#include "weaponcatch.h"   // WieldLeftGunOrHeldOver - the holsters swap sides (F5b stage 3)
 #include "lidhand.h"    // LidHandHandInZone - the hips yield to a lid / chest item first (trace 20261119_1240)
 
 #include <windows.h>
@@ -46,6 +48,8 @@
 namespace dlvr {
 
 extern bool ManualReload;   // manual_reload (reload.cpp) - the left hip is the ammo pouch only while it is on
+bool ReloadStandsDown();    // reload.cpp (reload.h) - F5b stage 1: no pouch while a gun is wielded LEFT (trace 20261211_1945)
+bool ReloadHandRight();     // reload.cpp (reload.h) - F5b stage 3: the RIGHT hand reloads the left-held gun
 
 // [DEP: holster_enable] required-for=the right-shoulder holster (HolsterEnable) - SPEC-SHOULDER-HOLSTER-2026-09-29
 //      tree=INERT. Was DEFAULT OFF. Off: HolsterPoll returns false at its first line and the vr_grip block is unchanged.
@@ -113,7 +117,6 @@ constexpr unsigned kDpadLeftBit = 0x80u;
 holster::Machine g_rhipMachine;
 holster::TapPulse g_rhipTap;
 holster::RateGate g_rhipEnterGate;
-holster::RateGate g_rhipExitGate;
 long g_rhipTaps = 0;
 long g_rhipTapPolls = 0;
 
@@ -222,12 +225,16 @@ void HolsterFireSwitch(ULONGLONG now)
     ++g_taps;
 }
 
+// F5b stage 3 (trace 20261212_1240): 1 = the holsters' sides are swapped. Pad thread writes it (HolsterFlipPoll); any thread reads it.
+volatile LONG g_flipped = 0;
+
+// The hand HolsterPoll reads (the right; the LEFT while the sides are swapped).
 void Pulse(float amplitude, int durationMs)
 {
     if (HolsterHaptic <= 0.0f) {
         return;
     }
-    if (!PulseController(kRightHand, amplitude, durationMs)) {
+    if (!PulseController(g_flipped ? kLeftHand : kRightHand, amplitude, durationMs)) {
         ++g_pulseRefused;
     }
 }
@@ -669,15 +676,22 @@ void BodyFrameUpdate()
         b.centre[kZoneRHip] = { rc[0], rc[1], rc[2] };
         b.centre[kZoneLHip] = { lc[0], lc[1], lc[2] };
         b.centre[kZoneLChest] = { cc[0], cc[1], cc[2] };
-        b.in[kZoneShoulder] = rOk && ZoneInStep(b.in[kZoneShoulder],
-                                                ZoneLocalNoCount(b, kZoneShoulder, eye, headYaw, r, b.centre[kZoneShoulder], true), sc,
+        // F5b stage 3 (trace 20261212_1240): with the sides swapped the LEFT hand is at the mirrored shoulder and the RIGHT at the
+        // mirrored chest. b.centre (and the snapshot other modules read) stays the NORMAL layout. COST: one load.
+        const bool flipped = g_flipped != 0;
+        const holster::Vec3 shC = holster::flip::CentreInUse(b.centre[kZoneShoulder], holster::flip::UseOf(holster::flip::kWeaponSwitch, flipped));
+        const holster::Vec3 chC = holster::flip::CentreInUse(b.centre[kZoneLChest], holster::flip::UseOf(holster::flip::kHeal, flipped));
+        const float shF[3] = { shC.x, shC.y, shC.z };
+        const float chF[3] = { chC.x, chC.y, chC.z };
+        b.in[kZoneShoulder] = (flipped ? lOk : rOk) && ZoneInStep(b.in[kZoneShoulder],
+                                                ZoneLocalNoCount(b, kZoneShoulder, eye, headYaw, flipped ? l : r, shC, true), shF,
                                                 HolsterRadius);
         b.in[kZoneRHip] = rOk && ZoneInStep(b.in[kZoneRHip], ZoneLocalNoCount(b, kZoneRHip, eye, headYaw, r, b.centre[kZoneRHip], false),
                                             rc, HolsterRHipRadius);
         b.in[kZoneLHip] = lOk && ZoneInStep(b.in[kZoneLHip], ZoneLocalNoCount(b, kZoneLHip, eye, headYaw, l, b.centre[kZoneLHip], false),
                                             lc, HolsterHipRadius);
-        b.in[kZoneLChest] = lOk && ZoneInStep(b.in[kZoneLChest],
-                                              ZoneLocalNoCount(b, kZoneLChest, eye, headYaw, l, b.centre[kZoneLChest], false), cc,
+        b.in[kZoneLChest] = (flipped ? rOk : lOk) && ZoneInStep(b.in[kZoneLChest],
+                                              ZoneLocalNoCount(b, kZoneLChest, eye, headYaw, flipped ? r : l, chC, false), chF,
                                               HolsterLChestRadius);
     }
 
@@ -690,7 +704,9 @@ void BodyFrameUpdate()
     // 2026-11-16 (trace 20261116_1450_hip_anchor_facing_v2, RUN HC1 replay): FacingStepV2 - held inside a 30 deg band, a head held
     // past it for 0.5 s followed only when BOTH hands confirm a body turn (rigid, near the body - which also lifts the zone freeze),
     // held while the head is pitched below -35 deg, no 70 deg clamp; the rest square-up and the zone / placing freezes as before.
-    const bool zoneFreeze = holster::FreezeFacing(b.in[kZoneShoulder], b.in[kZoneRHip], b.in[kZoneLHip] || b.in[kZoneLChest]);
+    // (the chest counts with the hip of the hand that uses it - the right hand's while the sides are swapped)
+    const bool zoneFreeze = g_flipped ? holster::FreezeFacing(b.in[kZoneShoulder], b.in[kZoneRHip] || b.in[kZoneLChest], b.in[kZoneLHip])
+                                      : holster::FreezeFacing(b.in[kZoneShoulder], b.in[kZoneRHip], b.in[kZoneLHip] || b.in[kZoneLChest]);
     const bool squeezed = (sqRok && sqR >= holster::kGripThreshold) || (sqLok && sqL >= holster::kGripThreshold);
     const float headPitch = holster::HeadPitch(head.orientation.x, head.orientation.y, head.orientation.z, head.orientation.w);
     // v2.1 posture (trace 20261116_1545_standing_posture): standing / seated from the eye's height above the runtime's floor.
@@ -907,14 +923,16 @@ void BodyFrameUpdate()
 // The zone's offset for its Machine: body-locked when its anchor and latch are ready, else `today` (head-relative) untouched.
 // Direction-free (2026-11-20, trace 20261120_1400): aligned to the hand round the anchor's axis (ZoneLocalNoCount); the right
 // shoulder excludes the space in front of the face. headYaw = the poll's own head yaw.
-void BodyLocal(int zone, const XrPosef& grip, float headYaw, holster::Vec3& local)
+// mirrorX (F5b stage 3): the zone mirrored to the other side of the body, for the hand that uses it then.
+void BodyLocal(int zone, const XrPosef& grip, float headYaw, holster::Vec3& local, bool mirrorX = false)
 {
     BodyFrame& b = g_bf;
     if (!b.anchorOk[zone]) { ++b.offNoAnchor[zone]; return; }
     if (!b.latch[zone].have) { ++b.offNoLatch[zone]; return; }
     ++b.onBody[zone];
     local = ZoneLocalNoCount(b, zone, { 0.0f, 0.0f, 0.0f }, headYaw, { grip.position.x, grip.position.y, grip.position.z },
-                             b.centre[zone], zone == kZoneShoulder);
+                             mirrorX ? holster::Vec3{ -b.centre[zone].x, b.centre[zone].y, b.centre[zone].z } : b.centre[zone],
+                             zone == kZoneShoulder);
 }
 
 // [HOLSTERPLACE] CHECK (Task 3 review I1): the independent test of a placement - the POLL's own hand-to-centre distance for a
@@ -1280,7 +1298,8 @@ void WheelPublishStick(const WheelDrive* w)
 
 void HolsterBodyReset() { InterlockedExchange(&g_bfResetAsked, 1); }
 
-void HolsterCancelRightGrip()
+// What HolsterPoll holds (the right hand's presses; the LEFT hand's while the sides are swapped - HolsterCancelRightGrip below).
+static void CancelGunHandPoll()
 {
     // A synthetic squeeze release is not a cancellation: the pre-lead wheel phase emits Tap, and a
     // previously queued TapPulse survives gameMenu=true. Withdraw these producers before masking.
@@ -1670,10 +1689,16 @@ bool HolsterPoll(bool vrGripOn, bool& outDpadRight, bool& outDpadLeft, bool& out
         }
         return false;
     }
-    const holster::Params params{ { HolsterCenterX, HolsterCenterY, HolsterCenterZ }, HolsterRadius };
+    // F5b stage 3 (trace 20261212_1240): the gun hand's two jobs. Not swapped: the RIGHT hand at the shoulder and the right hip, as
+    // always. Swapped (a gun wielded LEFT): the LEFT hand at the mirrored shoulder and the LEFT hip. COST: one load.
+    const bool flipped = g_flipped != 0;
+    const holster::flip::Use useW = holster::flip::UseOf(holster::flip::kWeaponSwitch, flipped);
+    const holster::flip::Use useI = holster::flip::UseOf(holster::flip::kItemSwap, flipped);
+    const Hand pollHand = useW.hand ? kLeftHand : kRightHand;
+    const holster::Params params = holster::flip::InUse({ { HolsterCenterX, HolsterCenterY, HolsterCenterZ }, HolsterRadius }, useW);
     float rc[3];
-    HolsterHipCentre(0, rc);   // holster_hip_from_calib: the calibrated belt centre, else holster_rhip_center_*
-    const holster::Params rhip{ { rc[0], rc[1], rc[2] }, HolsterRHipRadius };
+    HolsterHipCentre(useI.hand, rc);   // holster_hip_from_calib: the calibrated belt centre, else holster_rhip_center_*
+    const holster::Params rhip{ { rc[0], rc[1], rc[2] }, flipped ? HolsterHipRadius : HolsterRHipRadius };
     const int rhipMs = HolsterRHipTapMs < 20 ? 20 : (HolsterRHipTapMs > 450 ? 450 : HolsterRHipTapMs);
     static bool s_armedLogged = false;
     if (!s_armedLogged) {
@@ -1688,13 +1713,13 @@ bool HolsterPoll(bool vrGripOn, bool& outDpadRight, bool& outDpadLeft, bool& out
             rhipOn ? "ON" : "off", rhip.centre.x, rhip.centre.y, rhip.centre.z, rhip.radius, kDpadLeftBit, rhipMs);
     }
     if (shoulderOn && rhipOn && holster::ZonesOverlap(params, rhip)) {
-        static bool s_overlapLogged = false;
-        if (!s_overlapLogged) {
-            s_overlapLogged = true;
+        static bool s_overlapLogged[2] = {};   // per side set
+        if (!s_overlapLogged[flipped ? 1 : 0]) {
+            s_overlapLogged[flipped ? 1 : 0] = true;
             // [PROBE: HOLSTER] gate=holster_enable,holster_rhip_enable  site=HEADSET  log-only=yes
             LOG("holster: [HOLSTER] REFUSED - the shoulder and right hip zones OVERLAP (exit spheres touch), so one "
                 "press could fire both. Neither zone is active; R1 is unchanged. Move holster_center_* / "
-                "holster_rhip_center_* apart or shrink the radii.");
+                "holster_rhip_center_* apart or shrink the radii.%s", flipped ? " | sides swapped: the mirrored shoulder and the LEFT hip" : "");
         }
         return false;
     }
@@ -1703,11 +1728,11 @@ bool HolsterPoll(bool vrGripOn, bool& outDpadRight, bool& outDpadLeft, bool& out
     ++g_polls;
 
     holster::Input in{};
-    in.squeezeActive = GetControllerSqueeze(kRightHand, in.squeeze);
+    in.squeezeActive = GetControllerSqueeze(pollHand, in.squeeze);
     XrPosef head{};
     XrPosef grip{};
     const bool headOk = GetHeadPose(head);
-    const bool gripOk = GetControllerGripPose(kRightHand, grip);
+    const bool gripOk = GetControllerGripPose(pollHand, grip);
     if (!headOk) { ++g_noHead; }
     if (!gripOk) { ++g_noGrip; }
     in.poseOk = headOk && gripOk;
@@ -1723,17 +1748,18 @@ bool HolsterPoll(bool vrGripOn, bool& outDpadRight, bool& outDpadLeft, bool& out
     if (in.poseOk) {
         // the shoulder's lines below print the offset its Machine used; a zone that is off is not counted (review M3)
         const float hyR = holster::HeadYaw(head.orientation.x, head.orientation.y, head.orientation.z, head.orientation.w);
-        if (shoulderOn) { BodyLocal(kZoneShoulder, grip, hyR, in.local); }
-        if (rhipOn) { BodyLocal(kZoneRHip, grip, hyR, inH.local); }
-        // [HOLSTERPLACE] CHECK after a placement (review I1). Idle COST: two volatile reads.
-        if (shoulderOn) { PlaceCheckPoll(kZoneShoulder, in.local, params.centre); }
-        if (rhipOn) { PlaceCheckPoll(kZoneRHip, inH.local, rhip.centre); }
+        if (shoulderOn) { BodyLocal(kZoneShoulder, grip, hyR, in.local, useW.mirrorX); }
+        if (rhipOn) { BodyLocal(BodyOfPlace(useI.place), grip, hyR, inH.local); }
+        // [HOLSTERPLACE] CHECK after a placement (review I1). Idle COST: two volatile reads. Normal sides only (its line compares with
+        // the normal centre).
+        if (shoulderOn && !flipped) { PlaceCheckPoll(kZoneShoulder, in.local, params.centre); }
+        if (rhipOn && !flipped) { PlaceCheckPoll(kZoneRHip, inH.local, rhip.centre); }
     }
     // A zone that is off never updates its Machine: its Step stays all-false, so nothing below fires for it.
-    if (rhipOn) { HipYieldAsk(g_rhipYield, 1, g_rhipMachine, inH); }   // the right HIP only (spec §2.4)
+    if (rhipOn) { HipYieldAsk(g_rhipYield, useI.hand ? 0 : 1, g_rhipMachine, inH); }   // the right HIP only (spec §2.4)
     const holster::Step st = shoulderOn ? g_machine.Update(in, params) : holster::Step{};
     const holster::Step sr = rhipOn ? g_rhipMachine.Update(inH, rhip) : holster::Step{};
-    if (rhipOn) { HipYieldLog(g_rhipYield, "R", sr); }
+    if (rhipOn) { HipYieldLog(g_rhipYield, useI.hand ? "L" : "R", sr); }
     const bool rhipPending = rhipOn && g_rhipMachine.state() == holster::Press::Pending;
 
     if (st.entered) {
@@ -1818,37 +1844,19 @@ bool HolsterPoll(bool vrGripOn, bool& outDpadRight, bool& outDpadLeft, bool& out
         g_windowHadEvent = true;
         if (g_rhipEnterGate.Allow(now, kEdgeGapMs)) {
             const bool gripUp = g_rhipMachine.state() == holster::Press::Idle;
-            // [PROBE: HOLSTER] gate=holster_enable,holster_rhip_enable  site=HEADSET  log-only=yes
-            LOG("holster: [HOLSTER] ENTER right hip | local (%.3f, %.3f, %.3f) dist %.3f r %.3f | grip %s -> %s | "
-                "%ld more ENTER(s) inside the 500 ms gate since the last line",
-                inH.local.x, inH.local.y, inH.local.z, sr.dist, rhip.radius, gripUp ? "up" : "HELD",
-                gripUp ? "pulse" : "no pulse (a held grip entering stays R1)", g_rhipEnterGate.TakeSkipped());
+            // (its ENTER right hip line cut for 1.2, trace 20261213_2130; the gate still paces the pulse)
             if (gripUp && g_placing == 0) {   // spec 2.6, as above. COST: one volatile read.
                 Pulse(HolsterHaptic * 0.5f, 20);
             }
         }
     }
     if (sr.exited) {
-        g_windowHadEvent = true;
-        if (g_rhipExitGate.Allow(now, kEdgeGapMs)) {
-            // [PROBE: HOLSTER] gate=holster_enable,holster_rhip_enable  site=HEADSET  log-only=yes
-            LOG("holster: [HOLSTER] EXIT right hip %s | local (%.3f, %.3f, %.3f) dist %.3f exit-r %.3f | head %s "
-                "grip %s | %ld more EXIT(s) inside the 500 ms gate since the last line",
-                in.poseOk ? "by distance" : "POSE LOST", inH.local.x, inH.local.y, inH.local.z, sr.dist,
-                rhip.radius * holster::kExitScale, headOk ? "valid" : "MISSING", gripOk ? "valid" : "MISSING",
-                g_rhipExitGate.TakeSkipped());
-        }
+        g_windowHadEvent = true;   // (its EXIT right hip line and that line's gate cut for 1.2, trace 20261213_2130)
     }
     // 2026-10-27 (plan Task 4, D7): the item swap fires at the RELEASE of a short press; held to holster_wheel_hold_ms it opens the
     // game's throwables wheel instead (WheelDriveStep). A press the hip yield handed to a body never reaches pressHolster, so it
     // never starts the wheel (Review Focus 5).
-    if (sr.pressHolster) {
-        // [PROBE: HOLSTER] gate=holster_enable,holster_rhip_enable  site=HEADSET  log-only=yes
-        LOG("holster: [HOLSTER] PRESS right hip (item swap at the release, or the throwables wheel if held; R1 withheld for this "
-            "press) | local (%.3f, %.3f, %.3f) dist %.3f r %.3f | squeeze %.2f | head %s grip %s",
-            inH.local.x, inH.local.y, inH.local.z, sr.dist, rhip.radius, in.squeeze,
-            headOk ? "valid" : "MISSING", gripOk ? "valid" : "MISSING");
-    }
+    // (the PRESS right hip line cut for 1.2, trace 20261213_2130 - the RELEASE / ITEM SWAP / TAP END lines still name the press)
     if (sr.releaseSwitch || sr.cancelled) {
         // [PROBE: HOLSTER] gate=holster_enable,holster_rhip_enable  site=HEADSET  log-only=yes
         LOG("holster: [HOLSTER] RELEASE right hip%s | held %llu ms (the [WHEEL] line says tap or wheel)",
@@ -1983,7 +1991,7 @@ bool HolsterPoll(bool vrGripOn, bool& outDpadRight, bool& outDpadLeft, bool& out
     long hOk = 0;
     long hFail = 0;
     int hLast = 0;
-    if (GetHapticStats(kRightHand, hOk, hFail, hLast)) {
+    if (GetHapticStats(pollHand, hOk, hFail, hLast)) {
         if (!g_firstHapticResultLogged && (hOk + hFail) > 0) {
             g_firstHapticResultLogged = true;
             // [PROBE: HOLSTER] gate=holster_enable  site=HEADSET  log-only=yes
@@ -2131,7 +2139,7 @@ void PulseLeft(float amplitude, int durationMs)
     if (HolsterHaptic <= 0.0f) {
         return;
     }
-    if (!PulseController(kLeftHand, amplitude, durationMs)) {
+    if (!PulseController(g_flipped ? kRightHand : kLeftHand, amplitude, durationMs)) {   // the hand HolsterLeftPoll reads (F5b stage 3)
         ++g_lPulseRefused;
     }
 }
@@ -2215,7 +2223,8 @@ bool TapTick(LeftZone& z, ULONGLONG now)
 
 }  // namespace
 
-void HolsterCancelLeftGrip()
+// What HolsterLeftPoll holds (the left hand's presses; the RIGHT hand's while the sides are swapped).
+static void CancelFreeHandPoll()
 {
     auto clearZone = [](LeftZone& z) {
         z.machine = holster::Machine{};
@@ -2242,6 +2251,10 @@ void HolsterCancelLeftGrip()
     // its existing minimum duration, steering back to the current slot rather than the hovered slot.
 }
 
+// F5b stage 3 (trace 20261212_1240): a grip is cancelled in the poll that reads that HAND.
+void HolsterCancelRightGrip() { if (g_flipped) { CancelFreeHandPoll(); } else { CancelGunHandPoll(); } }
+void HolsterCancelLeftGrip() { if (g_flipped) { CancelGunHandPoll(); } else { CancelFreeHandPoll(); } }
+
 bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& outOwnsGrip)
 {
     outDpadDown = false;
@@ -2249,13 +2262,24 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
     outOwnsGrip = false;
     // Spec 2026-11-01 goal 2: the hip is the ammo POUCH - live only while manual_reload is on ("with manual reload OFF the left hip
     // is simply unused"); heal is the CHEST zone. COST: one bool read each.
-    const bool hipOn = HolsterHipEnable && ManualReload;
+    // F5b stage 1 (trace 20261211_1945): not while a gun is wielded in the LEFT hand - the manual reload stands down and the left grip is
+    // the gun hand's (its throw press). One load.
+    // F5b stage 3 (trace 20261212_1240): the free hand's three jobs. Not swapped: the LEFT hand at the left hip, the left chest and the
+    // left temple, as always. Swapped: the RIGHT hand at the RIGHT hip, the mirrored chest and the mirrored temple. The pouch is live
+    // only while the hand at it is the hand that reloads. COST: one load + ReloadHandRight's two.
+    const bool flipped = g_flipped != 0;
+    const holster::flip::Use useP = holster::flip::UseOf(holster::flip::kPouch, flipped);
+    const holster::flip::Use useH = holster::flip::UseOf(holster::flip::kHeal, flipped);
+    const holster::flip::Use useT = holster::flip::UseOf(holster::flip::kTorch, flipped);
+    const Hand pollHand = useP.hand ? kLeftHand : kRightHand;
+    const bool hipOn = HolsterHipEnable && ManualReload && !ReloadStandsDown() && flipped == ReloadHandRight();
     const bool headOn = HolsterHeadEnable;
     const bool chestOn = HolsterLChestEnable;
     // The crossbow's left-shoulder take (Task 4): it keeps the poll running even with every left zone off. COST: one volatile read.
     // Crossbow plan Task 5: also gated by ManualReload here - reload.cpp's tick stops running when manual_reload is switched off, so
     // its last "live" must not outlive the switch (one bool read).
-    const bool takeLive = g_xbowTakeLive != 0 && ManualReload;
+    // Never with the sides swapped: this poll reads the RIGHT hand then (a crossbow wielded left has no manual reload in build 1).
+    const bool takeLive = g_xbowTakeLive != 0 && ManualReload && !flipped;
     if (!hipOn && !headOn && !chestOn && !takeLive) {
         InterlockedExchange(&g_pouchHeld, 0);
         g_takeZoneWas = false;
@@ -2279,10 +2303,10 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
         return false;
     }
     float lc[3];
-    HolsterHipCentre(1, lc);   // holster_hip_from_calib: the calibrated belt centre, else holster_hip_center_*
-    const holster::Params hip{ { lc[0], lc[1], lc[2] }, HolsterHipRadius };
-    const holster::Params head{ { HolsterHeadCenterX, HolsterHeadCenterY, HolsterHeadCenterZ }, HolsterHeadRadius };
-    const holster::Params chest{ { HolsterLChestCenterX, HolsterLChestCenterY, HolsterLChestCenterZ }, HolsterLChestRadius };
+    HolsterHipCentre(useP.hand, lc);   // holster_hip_from_calib: the calibrated belt centre, else holster_hip_center_*
+    const holster::Params hip{ { lc[0], lc[1], lc[2] }, flipped ? HolsterRHipRadius : HolsterHipRadius };
+    const holster::Params head = holster::flip::InUse({ { HolsterHeadCenterX, HolsterHeadCenterY, HolsterHeadCenterZ }, HolsterHeadRadius }, useT);
+    const holster::Params chest = holster::flip::InUse({ { HolsterLChestCenterX, HolsterLChestCenterY, HolsterLChestCenterZ }, HolsterLChestRadius }, useH);
     const int hipMs = ClampMs(HolsterHipTapMs, 20, 450);   // the HEAL tap length (now fired by the chest)
     const int headMs = ClampMs(HolsterHeadTapMs, 20, 90);
 
@@ -2305,13 +2329,13 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
     else if (chestOn && hipOn && holster::ZonesOverlap(chest, hip)) { overlap = "the chest and hip"; }
     else if (chestOn && headOn && holster::ZonesOverlap(chest, head)) { overlap = "the chest and head"; }
     if (overlap) {
-        static bool s_overlapLogged = false;
-        if (!s_overlapLogged) {
-            s_overlapLogged = true;
+        static bool s_overlapLogged[2] = {};   // per side set
+        if (!s_overlapLogged[flipped ? 1 : 0]) {
+            s_overlapLogged[flipped ? 1 : 0] = true;
             // [PROBE: HOLSTER-L] gate=holster_hip_enable,holster_head_enable,holster_lchest_enable  site=HEADSET  log-only=yes
             LOG("holster: [HOLSTER-L] REFUSED - %s zones OVERLAP (exit spheres touch), so one press could fire both. No left "
                 "zone is active; L1 is unchanged. Move holster_hip_center_* / holster_head_center_* / holster_lchest_center_* "
-                "apart or shrink the radii.", overlap);
+                "apart or shrink the radii.%s", overlap, flipped ? " | sides swapped: the RIGHT hip, the mirrored chest / temple" : "");
         }
         InterlockedExchange(&g_pouchHeld, 0);
         g_takeZoneWas = false;   // the crossbow take is refused with them (fails closed)
@@ -2326,11 +2350,11 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
     ++g_lPolls;
 
     holster::Input in{};
-    in.squeezeActive = GetControllerSqueeze(kLeftHand, in.squeeze);
+    in.squeezeActive = GetControllerSqueeze(pollHand, in.squeeze);
     XrPosef hp{};
     XrPosef grip{};
     const bool headOk = GetHeadPose(hp);
-    const bool gripOk = GetControllerGripPose(kLeftHand, grip);
+    const bool gripOk = GetControllerGripPose(pollHand, grip);
     if (!headOk) { ++g_lNoHead; }
     if (!gripOk) { ++g_lNoGrip; }
     in.poseOk = headOk && gripOk;
@@ -2345,13 +2369,14 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
     BodyFrameUpdate();
     holster::Input inHip = in;
     const float hyL = in.poseOk ? holster::HeadYaw(hp.orientation.x, hp.orientation.y, hp.orientation.z, hp.orientation.w) : 0.0f;
-    if (in.poseOk && hipOn) { BodyLocal(kZoneLHip, grip, hyL, inHip.local); }
+    if (in.poseOk && hipOn) { BodyLocal(BodyOfPlace(useP.place), grip, hyL, inHip.local); }
     holster::Input inChest = in;
-    if (in.poseOk && chestOn) { BodyLocal(kZoneLChest, grip, hyL, inChest.local); }
+    if (in.poseOk && chestOn) { BodyLocal(kZoneLChest, grip, hyL, inChest.local, useH.mirrorX); }
     // [HOLSTERPLACE] CHECK after a placement (review I1). Idle COST: three volatile reads. Zones are PLACEMENT indices here.
-    if (in.poseOk && hipOn) { PlaceCheckPoll(holster::place::kLHip, inHip.local, hip.centre); }
-    if (in.poseOk && headOn) { PlaceCheckPoll(holster::place::kHead, in.local, head.centre); }
-    if (in.poseOk && chestOn) { PlaceCheckPoll(holster::place::kLChest, inChest.local, chest.centre); }
+    // Normal sides only (its line compares with the normal centre).
+    if (in.poseOk && hipOn && !flipped) { PlaceCheckPoll(holster::place::kLHip, inHip.local, hip.centre); }
+    if (in.poseOk && headOn && !flipped) { PlaceCheckPoll(holster::place::kHead, in.local, head.centre); }
+    if (in.poseOk && chestOn && !flipped) { PlaceCheckPoll(holster::place::kLChest, inChest.local, chest.centre); }
 
     // The crossbow's left-shoulder TAKE zone (plan 2026-11-03-manual-reload-crossbow Task 4): the LEFT hand against the right-shoulder
     // zone mirrored in x, in the SHOULDER's frame (its body latch when latched, else head-relative - ZoneLocalNoCount, which does not
@@ -2434,11 +2459,11 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
     InterlockedExchange(&g_boltHold, g_boltHoldArmed ? 1 : 0);
     InterlockedExchange(&g_boltTakeLive, takeLive ? 1 : 0);
 
-    if (hipOn) { HipYieldAsk(g_lhipYield, 0, g_hip.machine, inHip); }   // the left HIP only - the temple never yields (spec §2.4)
+    if (hipOn) { HipYieldAsk(g_lhipYield, useP.hand ? 0 : 1, g_hip.machine, inHip); }   // the left HIP only - the temple never yields (spec §2.4)
     const holster::Step sh = PollZone(g_hip, hipOn, inHip, hip, hipMs, now, headOk, gripOk);
     const holster::Step sd = PollZone(g_head, headOn, inHead, head, headMs, now, headOk, gripOk);
     const holster::Step sc = PollZone(g_chest, chestOn, inChest, chest, hipMs, now, headOk, gripOk);
-    if (hipOn) { HipYieldLog(g_lhipYield, "L", sh); }
+    if (hipOn) { HipYieldLog(g_lhipYield, useP.hand ? "L" : "R", sh); }
     InterlockedExchange(&g_pouchHeld, (hipOn && g_hip.machine.state() == holster::Press::Holster) ? 1 : 0);
     const bool hipPending = hipOn && g_hip.machine.state() == holster::Press::Pending;
     if (sh.pressHolster || sd.pressHolster || sc.pressHolster || sh.pressNormal || sd.pressNormal || sc.pressNormal) {
@@ -2475,7 +2500,7 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
     long hOk = 0;
     long hFail = 0;
     int hLast = 0;
-    if (GetHapticStats(kLeftHand, hOk, hFail, hLast)) {
+    if (GetHapticStats(pollHand, hOk, hFail, hLast)) {
         if (!g_lFirstHapticResultLogged && (hOk + hFail) > 0) {
             g_lFirstHapticResultLogged = true;
             // [PROBE: HOLSTER-L] gate=holster_hip_enable,holster_head_enable  site=HEADSET  log-only=yes
@@ -2506,6 +2531,64 @@ bool HolsterLeftPoll(bool vrGripOn, bool& outDpadDown, bool& outDpadUp, bool& ou
 
     outOwnsGrip = sh.ownsGrip || sd.ownsGrip || sc.ownsGrip;
     return suppressL1;
+}
+
+bool HolstersFlipped() { return g_flipped != 0; }
+
+// [LOADBEARING: holster sides] (no key) F5b stage 3 build 1 (trace 20261212_1240): while a GUN is wielded LEFT the gun hand's holsters
+//      (weapon switch, item swap) are the LEFT hand's and the free hand's (pouch, heal, torch) are the RIGHT hand's. AFTER both polls, so
+//      a release is seen by its machine (and its tap sent) before the sides change. Pad thread. COST: two loads + one squeeze read per
+//      hand with a press going on; a reset + one line per change.
+void HolsterFlipPoll()
+{
+    const bool was = g_flipped != 0;
+    // left-handed mode (trace 20261213_1840; Jay: "Flip them for melee too" -> "Yes, mirrored from the start"): also while dominant_hand =
+    // Left, except while a two-handed melee, the crossbow or the bow is held (weaponcatch.cpp DominantFlipWanted). COST: three loads.
+    const bool want = WieldLeftGunOrHeldOver() || DominantFlipWanted();
+    const bool placing = g_placing != 0;
+    if (was == want && !(placing && was)) { return; }
+    // A press counts only while its grip is down: a zone switched off mid-press leaves its machine as it was and must not hold the sides.
+    const auto down = [](Hand h) { float s = 0.0f; return GetControllerSqueeze(h, s) && s >= holster::kGripThreshold; };
+    const auto going = [](const holster::Machine& m) {
+        return m.state() == holster::Press::Holster || m.state() == holster::Press::Pending;
+    };
+    const auto wheelOn = [](const WheelDrive& w) { return w.m.ButtonDown() || w.confirming; };
+    const bool gunHand = (going(g_machine) || going(g_rhipMachine)) && down(was ? kLeftHand : kRightHand);
+    const bool freeHand = (going(g_hip.machine) || going(g_head.machine) || going(g_chest.machine)) && down(was ? kRightHand : kLeftHand);
+    const bool wheels = (HolsterEnable || HolsterRHipEnable) && (wheelOn(g_wWeapons) || wheelOn(g_wThrow));
+    const bool now = holster::flip::StepSide(was, want, gunHand || freeHand || wheels, placing);
+    static bool s_waitSaid = false;
+    if (now == was) {
+        if (!s_waitSaid && now != want) {
+            s_waitSaid = true;
+            // [PROBE: HOLSTER] gate=holster_enable,holster_rhip_enable  site=HEADSET  log-only=no
+            LOG("holster: [HOLSTER] SIDES WAIT (%s wanted) - gun hand's press %d, free hand's press %d, a wheel %d, placing %d",
+                want ? "swapped" : "normal", gunHand ? 1 : 0, freeHand ? 1 : 0, wheels ? 1 : 0, placing ? 1 : 0);
+        }
+        return;
+    }
+    s_waitSaid = false;
+    g_machine = holster::Machine{};
+    g_rhipMachine = holster::Machine{};
+    g_hip.machine = holster::Machine{};
+    g_head.machine = holster::Machine{};
+    g_chest.machine = holster::Machine{};
+    g_rhipYield = HipYield{};
+    g_lhipYield = HipYield{};
+    InterlockedExchange(&g_pouchHeld, 0);
+    g_takePrevDown = true;   // a grip already held is not a take press (as the left poll's own early return)
+    g_wWeapons.hand = now ? kRightHand : kLeftHand;   // the pointer is the free hand's
+    g_wThrow.hand = now ? kRightHand : kLeftHand;
+    InterlockedExchange(&g_flipped, now ? 1 : 0);
+    // [PROBE: HOLSTER] gate=holster_enable,holster_rhip_enable  site=HEADSET  log-only=no
+    LOG("holster: [HOLSTER] SIDES %s", now
+            ? (WieldLeftGunOrHeldOver()
+                   ? "SWAPPED (a gun is wielded LEFT): left hand = weapon switch at the LEFT shoulder, item swap at the LEFT hip ; right hand = "
+                     "ammo at the RIGHT hip, heal at the RIGHT chest, torch at the RIGHT temple"
+                   : "SWAPPED (dominant_hand = Left): left hand = weapon switch at the LEFT shoulder, item swap at the LEFT hip ; right hand = "
+                     "ammo at the RIGHT hip, heal at the RIGHT chest, torch at the RIGHT temple")
+            : (placing ? "BACK (a holster is being placed): the normal layout"
+                       : "BACK (no gun is wielded left, and dominant_hand is Right or a right-hand weapon is held): the normal layout"));
 }
 
 bool HolsterLeftPouchHeld() { return g_pouchHeld != 0; }
@@ -2680,8 +2763,11 @@ struct PlaceFrame {
     bool          stale;
     double        ageMs;
 };
-PlaceFrame PlaceFrameOf(int zone, const XrPosef& head)
+// flipped (F5b stage 3, trace 20261212_1240): the zone as the swapped sides use it - the other hand, the mirrored centre. The rings only;
+// a placement and its sphere keep the normal layout.
+PlaceFrame PlaceFrameOf(int zone, const XrPosef& head, bool flipped = false)
 {
+    const holster::flip::Use use = holster::flip::UseOfPlace(zone, flipped);
     const holster::Vec3 eye{ head.position.x, head.position.y, head.position.z };
     const float qx = head.orientation.x, qy = head.orientation.y, qz = head.orientation.z, qw = head.orientation.w;
     PlaceFrame f{ eye, holster::HeadYaw(qx, qy, qz, qw), false, false, -1.0 };
@@ -2708,9 +2794,9 @@ PlaceFrame PlaceFrameOf(int zone, const XrPosef& head)
         // No grip pose = the snapshot's yaw (the old frame).
         float y = s.yaw;
         XrPosef gp{};
-        const Hand hand = (bz == kZoneShoulder || bz == kZoneRHip) ? kRightHand : kLeftHand;
+        const Hand hand = use.hand ? kLeftHand : kRightHand;
         if (GetControllerGripPose(hand, gp)) {
-            const holster::Vec3& c = s.centre[bz];
+            const holster::Vec3 c = holster::flip::CentreInUse(s.centre[bz], use);
             y = holster::AlignYawToHand(an, { L.eyeFromAnchor.x + c.x, L.eyeFromAnchor.y + c.y, L.eyeFromAnchor.z + c.z },
                                         { gp.position.x, gp.position.y, gp.position.z }, s.yaw);
         }
@@ -2848,20 +2934,22 @@ bool HolsterSameHandOverlap(int hand)
     return false;
 }
 
-bool HolsterZoneWorld(int zone, float out[3])
+static bool ZoneWorldOf(int zone, float out[3], bool flipped)
 {
     if (zone < 0 || zone >= holster::place::kZones) { return false; }
     XrPosef head{};
     if (!GetHeadPose(head)) { return false; }
     float c[3];
     HolsterZoneParams(zone, c, nullptr, nullptr);
-    const PlaceFrame f = PlaceFrameOf(zone, head);
-    const holster::Vec3 w = holster::ToWorldYaw({ c[0], c[1], c[2] }, f.yaw);
+    const PlaceFrame f = PlaceFrameOf(zone, head, flipped);
+    const holster::Vec3 w = holster::ToWorldYaw(holster::flip::CentreInUse({ c[0], c[1], c[2] }, holster::flip::UseOfPlace(zone, flipped)), f.yaw);
     out[0] = f.origin.x + w.x;
     out[1] = f.origin.y + w.y;
     out[2] = f.origin.z + w.z;
     return true;
 }
+
+bool HolsterZoneWorld(int zone, float out[3]) { return ZoneWorldOf(zone, out, false); }
 
 bool HolsterPlacing() { return g_placing != 0; }
 
@@ -3264,14 +3352,21 @@ int HolsterRingTargets(float centre[][3], float radius[], float alpha[], int max
     bool in[holster::place::kZones] = {};
     float w[holster::place::kZones][3] = {};
     float r[holster::place::kZones] = {};
+    const bool flipped = g_flipped != 0;   // F5b stage 3: the rings sit where the swapped holsters are. COST: one load per frame
     for (int z = 0; z < holster::place::kZones; ++z) {
         // No shoulder ring (Jay 2026-11-20: "we don't need the shoulder holsters to be visible. Just the chest & hips are fine"; trace
         // 20261120_1535). Rings only - the placement sphere still shows the shoulder while it is placed; the grab is unchanged.
         if (z == holster::place::kShoulder) { continue; }
         float local[3];
         bool enabled = false;
-        if (!HolsterZoneParams(z, local, &r[z], &enabled) || !enabled || !(r[z] > 0.0f) || !HolsterZoneWorld(z, w[z])) { continue; }
-        const int h = (z == holster::place::kShoulder || z == holster::place::kRHip) ? 0 : 1;   // the hand that uses this holster
+        const bool haveZone = HolsterZoneParams(z, local, &r[z], &enabled);
+        if (flipped) {   // the hips carry each other's job, so each other's switch
+            const holster::flip::Job job = holster::flip::JobAt(z, true);
+            if (job == holster::flip::kItemSwap) { enabled = HolsterRHipEnable; }
+            else if (job == holster::flip::kPouch) { enabled = HolsterHipEnable && ManualReload && ReloadHandRight(); }
+        }
+        if (!haveZone || !enabled || !(r[z] > 0.0f) || !ZoneWorldOf(z, w[z], flipped)) { continue; }
+        const int h = holster::flip::UseOfPlace(z, flipped).hand;   // the hand that uses this holster
         if (!gOk[h]) { continue; }
         const float dx = g[h].position.x - w[z][0], dy = g[h].position.y - w[z][1], dz = g[h].position.z - w[z][2];
         d[z] = std::sqrt(dx * dx + dy * dy + dz * dz) - r[z];

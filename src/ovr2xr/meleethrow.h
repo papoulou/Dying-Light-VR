@@ -11,6 +11,23 @@ extern float ThrowTrigPress;       // throw_trig_press
 extern float ThrowTrigRelease;     // throw_trig_release
 extern float ThrowReleaseSpeed;    // throw_release_speed    - m/s forward at the let-go
 extern float ThrowSwingHoldoffMs;  // throw_swing_holdoff_ms
+extern bool  WeaponThrowGrip;      // weapon_throw_grip      - the grip arms the throw (the only source - RT is off). LOCKED ON.
+
+// Grip throw (plan 2026-12-11-weapon-throw-catch Task 4). The owner of the right grip at a press, as ovr2xr.cpp's pad poll names it
+// (0 = none; the first true in this order - trace 20261211_1215_gripthrow_arm).
+enum GripOwner {
+    kGripOwnerNone = 0, kGripOwnerBlocked, kGripOwnerClimb, kGripOwnerHolster, kGripOwnerLidZone, kGripOwnerLoot, kGripOwnerCamo,
+    kGripOwnerPushGrab, kGripOwnerCarried, kGripOwnerTwoHand, kGripOwnerBody, kGripOwnerWristPlace, kGripOwnerHolsterPlace,
+    kGripOwnerCount
+};
+// Pad thread, once per pad poll, AFTER every right-grip consumer has polled (ovr2xr.cpp, right after ClimbPadFinalize). Decides each
+// right-grip press once: free = no owner at its start; while `pending` (loot's limb query still deciding it) the verdict waits. The
+// verdict is published for ThrowFrame. weapon_throw_grip=0 -> returns at its first line. COST: a few compares; one volatile write
+// per press.
+void GripThrowPressPoll(bool gripOk, float squeeze, int owner, bool pending);
+// F5a, the gun throw (trace docs/traces/20261211_1656_gun_throw.md): the pad thread's verdict on the current weapon-hand grip press, the
+// same value ThrowFrame reads - (id << 1) | free; 0 = no press decided yet. Any thread. COST: one 64-bit interlocked read.
+long long GripThrowPressVerdict();
 
 // Once per primary WeaponMeleeController slot-16 frame, from swing.cpp DriverFrame after the detector (game thread,
 // inside the driver gate). Returns true when the swing must NOT call the hit this frame. throw_enable=0 or not armed

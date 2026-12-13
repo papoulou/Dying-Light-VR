@@ -1,6 +1,6 @@
 ﻿<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
  x:Class="Harran.MainWindow" Width="1120" Height="700" WindowDecorations="None" CanResize="False"
- Title="Dying Light VR • Portable 2.4.1" WindowStartupLocation="CenterScreen" Background="#101011"
+ Title="Dying Light VR • Portable 2.5.0" WindowStartupLocation="CenterScreen" Background="#101011"
  FontFamily="Segoe UI" Foreground="#FAF8F3">
  <Window.Styles>
    <Style Selector="Button">
@@ -34,6 +34,12 @@
      <TextBlock Text="DXVK 3.2.1" FontSize="14" FontWeight="Bold" LetterSpacing="1.2" Foreground="#FF8A42"/>
      <Path Stroke="#FC8242" StrokeThickness="1.6" VerticalAlignment="Center" Data="M0,5 H25 M19,0 L25,5 L19,10"/>
      <TextBlock Text="VULKAN" FontSize="14" LetterSpacing="1.4" FontWeight="Bold" Foreground="#FFF1DA"/>
+    </StackPanel>
+   </Border>
+   <Border VerticalAlignment="Top" HorizontalAlignment="Left" Margin="122,404,0,0" Width="233" CornerRadius="2" Background="#ED13100E" BorderBrush="#C48049" BorderThickness="1" IsHitTestVisible="False">
+    <StackPanel Orientation="Horizontal" Spacing="12" HorizontalAlignment="Center" Margin="0,5">
+     <TextBlock x:Name="BaseLabel" Text="MOD DE BASE" FontSize="13" FontWeight="Bold" LetterSpacing="1.4" Foreground="#FFF1DA"/>
+     <TextBlock Text="v1.2" FontSize="13" FontWeight="Bold" LetterSpacing="1.2" Foreground="#FF8A42"/>
     </StackPanel>
    </Border>
    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,10,12,0">
@@ -72,7 +78,7 @@
       </Grid>
      </Border>
     </Grid>
-    <TextBlock x:Name="Caption13" Grid.Column="4" Classes="caption" Text="OPENXR   /   STÉRÉO   /   V2.4.1" VerticalAlignment="Center"/>
+    <TextBlock x:Name="Caption13" Grid.Column="4" Classes="caption" Text="OPENXR   /   STÉRÉO   /   V2.5.0" VerticalAlignment="Center"/>
     <Grid Grid.Column="4" Grid.Row="1" ColumnDefinitions="*,156">
      <TextBlock Classes="row" x:Name="PresetLabel" Text="Preset DLSS"/>
      <ComboBox Grid.Column="1" x:Name="Preset" HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="37" Background="#EE28292A" BorderBrush="#525254" CornerRadius="3" ToolTip.Tip="Mod et profil NVIDIA de Dying Light"/>

@@ -733,6 +733,11 @@ bool OnBind(ID3D11DeviceContext* ctx, UINT numViews, ID3D11RenderTargetView* con
 void OnSrv(UINT numViews, ID3D11ShaderResourceView* const* srvs);
 void Init();
 }
+// AFW LIGHTNING FLASH (trace docs/traces/20261207_1105_afw_flash_swap.md): spots the Data3 flash marker bind. Defined after hudlayer::
+// (it uses KindOf); called from the render-target hook on every bind.
+namespace afwflash {
+void OnBind(ID3D11RenderTargetView* r0);
+}
 volatile LONG g_execCommandLists = 0;
 volatile LONG g_deferredMade     = 0;
 
@@ -1345,6 +1350,9 @@ void STDMETHODCALLTYPE HookedOMSetRenderTargets(
 
     // GPU FRAME BREAKDOWN v2 ([GPUFRAME], INV-583): a mark when the (RTV0, DSV) pair changes. Inert unless dlvr\gpu_frame.txt.
     if (gpuframe::g_on) { gpuframe::OnBind(self, NumViews, ppRTVs, pDSV); }
+
+    // AFW LIGHTNING FLASH: the game's own bind sequence, read for the Data3 flash marker (one call + one bool test while AFW is off).
+    afwflash::OnBind((NumViews && ppRTVs) ? ppRTVs[0] : nullptr);
 
     // RECON v2 FIX. The counter used to sit BELOW this early-out, so it could
     // only ever read 1 - and it duly reported "1 GBuffer bind" for a 120 s VR
@@ -8555,6 +8563,85 @@ void PanelEnd()
 }
 }  // namespace hudlayer
 
+// ===== AFW LIGHTNING FLASH (2026-12-07; Jay: "We need to fix the lightning with afw" -> "Yes, go with PureDark's swap"; trace
+// docs/traces/20261207_1105_afw_flash_swap.md, INV-781, D-434). =====
+// WHY: the storm flash is script data that changes every frame (our Data0 weather.scr:145-149) and under AFW the held eye shows the
+// previous frame's render, so for a frame one eye is lit and the other is not. While a flash is on, the rebuild takes the DRAWN eye's
+// pixels first (PureDark's swap) - the held eye then shows this frame's lighting wherever the drawn eye can see the point.
+// THE SIGNAL: our Data3 render_loop issues ONE extra bind of _LUM_32x16 (no draw) just before the exposure chain's copy_4, only while
+// If("i_pp_OculusEnable") and If("f_pp_lightning_on") (value > 0.0001). Every other 32x16 R32F bind has a 16x16 R32F neighbour - the
+// chain (other -> 32x16 -> 16x16) and the HUD bracket (16x16 -> 32x16 -> eye; 32x16 -> 16x16) - so the marker is a 32x16 bind whose
+// previous AND next binds are not 16x16. One D3D thread (INV-152): the marker precedes this eye's tonemap draw, where AfwDepthCopy
+// stamps the copy (OnCopy); the rebuild at the same frame's submit reads the stamp (SwapFor).
+// THE HOLD: on for kHold tonemap serials after the last flashed copy - the held image is the previous serial, and a frame inside a
+// burst whose mask is too small for the If (clouds still switched off by weather.scr:181) sits between flashed ones.
+// COST: AFW off -> one call + one bool test per bind. On -> per bind one hudlayer::KindOf (pointer-hash probe; desc read once per
+// view) + two compares; per copy one bool; per rebuild one subtraction. A false marker can only turn the swap ON, never off.
+namespace afwflash {
+constexpr long kHold = 45;          // tonemap serials (~0.5 s at 90 fps)
+int  g_k1 = 0;                      // the kind of the last bind (hudlayer kinds)
+bool g_pend = false;                // the last bind was 32x16 R32F and the one before it was not 16x16 R32F
+bool g_seen = false;                // a marker since the last AFW copy
+bool g_any = false;                 // a flashed copy exists
+long g_lastSerial = 0;              // g_afwTonemapN of the newest copy that carried a flash
+bool g_on = false;                  // the last rebuild had the swap on
+long g_marks = 0, g_flashCopies = 0, g_swaps = 0, g_burstFrom = 0, g_bursts = 0;
+bool g_saidReady = false, g_saidFirst = false;
+
+void OnBind(ID3D11RenderTargetView* r0)
+{
+    if (!afwdepth::g_have || hudlayer::t_busy) {
+        if (!afwdepth::g_have) { g_k1 = hudlayer::kOther; g_pend = false; }
+        return;
+    }
+    const int k = hudlayer::KindOf(r0);
+    if (g_pend && k != hudlayer::kB16) { g_seen = true; ++g_marks; }
+    g_pend = (k == hudlayer::kL32 && g_k1 != hudlayer::kB16);
+    g_k1 = k;
+}
+
+// AfwDepthCopy, right after the copy is stamped with its tonemap serial.
+void OnCopy(long serial)
+{
+    if (!g_seen) { return; }
+    g_seen = false;
+    g_any = true;
+    g_lastSerial = serial;
+    ++g_flashCopies;
+    if (!g_saidFirst) {
+        g_saidFirst = true;
+        // [PROBE: AFWFLASH] gate=afw_alt_eye + afw_rebuild, a storm flash in VR (once per session)  site=HEADSET  log-only=no
+        LOG("[AFWFLASH] FIRST flash marker (logged once): the Data3 marker bind was seen before AFW copy serial %ld (marker binds so "
+            "far %ld) - the rebuild now takes the drawn eye first for %ld serials after each flashed copy", serial, g_marks, kHold);
+    }
+}
+
+// AfwRebuildRun, once per rebuild that passed its checks: true = this rebuild takes the drawn eye first.
+bool SwapFor(long serial)
+{
+    if (!g_saidReady) {
+        g_saidReady = true;
+        // [PROBE: AFWFLASH] gate=afw_alt_eye + afw_rebuild (the first rebuild of the session)  site=HEADSET  log-only=no
+        LOG("[AFWFLASH] READY (logged unconditionally, first rebuild): watching for the Data3 storm-flash marker (hold %ld serials). "
+            "No marker = no storm flash yet, or a Data3 without the marker (then no [AFWFLASH] FIRST line ever prints in a storm)",
+            kHold);
+    }
+    const bool on = g_any && serial >= g_lastSerial && serial - g_lastSerial <= kHold;
+    if (on) {
+        if (!g_on) { g_burstFrom = serial; g_swaps = 0; }
+        ++g_swaps;
+    } else if (g_on) {
+        ++g_bursts;
+        // [PROBE: AFWFLASH] gate=afw_alt_eye + afw_rebuild, at the end of each flash burst (event-driven)  site=HEADSET  log-only=no
+        LOG("[AFWFLASH] BURST %ld ended: drawn eye first for %ld rebuilds (serials %ld..%ld) | flashed copies %ld, marker binds %ld",
+            g_bursts, g_swaps, g_burstFrom, serial - 1, g_flashCopies, g_marks);
+        g_flashCopies = 0; g_marks = 0;
+    }
+    g_on = on;
+    return on;
+}
+}  // namespace afwflash
+
 // ===== UI MATRIX PROBE - marker dlvr\ui_matrix_probe.txt, LOG-ONLY (2026-10-11, INV-530; Jay: "Pause menu & main menu
 // first"). =====
 // QUESTIONS (one run): (a) WHICH render target receives the menus' draws at the main menu and in the pause menu - the
@@ -12863,6 +12950,7 @@ void AfwDepthCopy(ID3D11DeviceContext* ctx, int eye)
     //      that unprojects it keeps it (Strip removed it too = every point on a wrong ray at symmetric_fov 0). Symmetric: == Strip exactly.
     if (g_vpOk[slot]) { realjit::StripJitter(g_cbSnapData, g_vp[slot]); }
     g_serial[slot] = g_afwTonemapN;
+    afwflash::OnCopy(g_afwTonemapN);   // AFW LIGHTNING FLASH: this image carried the Data3 flash marker -> the rebuild's hold starts here
     // [AFWMOT]: this image's motion buffer, beside its depth. Switched off -> the copy is released (no stale serial).
     if (want & 4) {
         if (EnsureMv()) { ctx->CopyResource(g_mvCopy, g_mvTex); g_mvSerial = g_afwTonemapN; ++g_mvCopies; }
@@ -12933,8 +13021,9 @@ cbuffer C : register(b0) {
   float4 mot;             // [AFWMOT] x 1 = the fresh image's motion copy AND both masks are bound, y the "moving"
                           // threshold in depth texels; z 1 = [AFWHM]'s held-pose map for the fresh image AND both masks
                           // are bound; w 1 = STAGE 2b (afw_rb_fg_move): mapH carries held body texels from that map
-  float4 rul2;            // x / y / z RETIRED 2026-10-07 (audit section 2): were afw_rb_nearmiss_world / afw_rb_fill_world (D-192)
-                          // and afw_rb_bicubic (D-194), all ruled out - kept as fields so the layout does not move; always 0
+  float4 rul2;            // x = FLASH (2026-12-07, afwflash): 1 = a storm flash is on - the drawn eye's world first (PureDark's swap)
+                          // y / z RETIRED 2026-10-07 (audit section 2): were afw_rb_fill_world (D-192) and afw_rb_bicubic (D-194)
+                          // (x was afw_rb_nearmiss_world) - kept as fields so the layout does not move; always 0
                           // w = EDGE HOLD radius in depth texels (0 = off): "fresh is nearer" is overruled where the held image
                           // has that depth within the radius (INV-461 / 462)
   float4 rul3;            // INV-465: x 1 = the EDGE RING (afw_rb_fg_edge_ring) - a held texel beside a held body texel that the
@@ -13278,6 +13367,9 @@ float4 compose(float2 t, out float cls, out float resc, out float fg, out float 
   if (bF && !(okH && !stale && farc(tH) < farc(tF) * (1.0 - misc.w))) {
     c = shade(rcF, sF); cls = 6.0; resc = rF ? 1.0 : 0.0;      // rule 1: the body / weapon from the fresh eye
     fg = 1.0; g_src = float3(sF, 1.0);
+  } else if (rul2.x > 0.5 && okF && !(okH && !stale && farc(tH) < farc(tF) * (1.0 - misc.w))) {
+    c = shade(rcF, sF); cls = 1.0; resc = rF ? 1.0 : 0.0;      // FLASH: a storm flash is on - the drawn eye's world first,
+    fg = fgF(sF) ? 1.0 : 0.0; g_src = float3(sF, 1.0);         // unless the held image has something clearly nearer there
   } else if (okH && !stale && !nearer) {
     c = shade(rcH, sH); cls = 0.0; resc = rH ? 1.0 : 0.0;      // the held eye's own world
     fg = fgH(sH) ? 1.0 : 0.0; g_src = float3(sH, 0.0);
@@ -14536,6 +14628,9 @@ int AfwRebuildRun(ID3D11Texture2D* T, const int hv[4], const int fv[4], int held
     cb.sw[3] = (flags & 64) ? 1.0f : 0.0f;   // the FOREGROUND RULES (afw_rb_fg_rules); the shader also needs sw.z
     // INV-455: bit 12 = the near miss takes world candidates only, bit 13 = the fill takes world seeds only (both need sw.z)
     cb.rul2[0] = cb.rul2[1] = cb.rul2[2] = 0.0f;   // retired 2026-10-07 (flag bits 12 / 13 / 14 - D-192 / D-194)
+    // AFW LIGHTNING FLASH (2026-12-07): rul2.x re-used - 1 = a storm flash in the fresh or held image (or inside the hold): compose
+    // takes the drawn eye's world first. 0 = the ladder exactly as before.
+    cb.rul2[0] = afwflash::SwapFor(g_afwTonemapN) ? 1.0f : 0.0f;
     // INV-465: bit 19 = the edge ring (afw_rb_fg_edge_ring; acts only with the move, mot.w, and both masks, sw.z), bit 20 = the
     // nearest-per-side fill (afw_rb_fill_near). "Moved" = the move carried the neighbour further than the sample tolerance.
     cb.rul3[0] = (flags & (1 << 19)) ? 1.0f : 0.0f; cb.rul3[1] = (flags & (1 << 20)) ? 1.0f : 0.0f;

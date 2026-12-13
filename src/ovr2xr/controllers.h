@@ -158,7 +158,9 @@ extern int  ComfortMeleeSteady;         // comfort_melee_steady 0-100
 // z = -forward) for anything placed IN the raw grip space (wristquad's quads); false = all zero.
 extern float RigHandOffsetRFwdCm, RigHandOffsetRUpCm, RigHandOffsetRRightCm;
 extern float RigHandOffsetLFwdCm, RigHandOffsetLUpCm, RigHandOffsetLRightCm;
-bool RigHandOffsetLocalM(Hand hand, float out[3]);
+bool RigHandOffsetLocalM(Hand hand, float out[3]);   // + the live per-weapon record (weaponoffset.h), trace 20261209_1048
+// The grip pose minus the per-weapon part (the settings offset kept): the arm calibration's sampler reads this.
+bool GetControllerGripPoseBase(Hand hand, XrPosef& outPose);
 
 // Analog trigger pull, 0..1. False (outValue untouched) if the action isn't
 // active for this hand - e.g. no controller bound yet. Backed by the same

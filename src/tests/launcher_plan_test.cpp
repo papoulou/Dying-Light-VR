@@ -131,6 +131,15 @@ int main()
         CHECK(a.empty());
         CHECK(refusal.find("Data3") != std::string::npos && refusal.find("erify") != std::string::npos);
     }
+    {   // the 1.1 Data3 on disk (6cef73ec, every 1.1 user) -> refused as the mod's (trace 20261207_1105)
+        DetectedState s;
+        InstallInputs in = Fresh(r, s);
+        in.diskMd5 = {{"dw/data3.pak", "6cef73ecb9ef974375bf6304f334e6ac"}};
+        std::string refusal;
+        const auto a = PlanLauncherInstall(in, &refusal);
+        CHECK(a.empty());
+        CHECK(refusal.find("Data3") != std::string::npos && refusal.find("erify") != std::string::npos);
+    }
     {   // the GORE1 test Data3 left on disk (5eb35bd8, Jay's disk 12-06) -> refused (trace 20261206_1608)
         DetectedState s;
         InstallInputs in = Fresh(r, s);

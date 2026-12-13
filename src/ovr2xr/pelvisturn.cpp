@@ -25,6 +25,7 @@
 
 #if __has_include("../common/buildrva.h")
 #include "../common/buildrva.h"   // the BETA tree: which build is loaded
+#include "rtti_vtable.h"          // RttiFindVtable - the Epic build's PlayerFppVis vtable (trace 20261213_1750_epic_six_port)
 #define DLVR_PELVISTURN_HAVE_BUILDRVA 1
 #endif
 #include "../common/log.h"
@@ -35,7 +36,9 @@ namespace dlvr {
 namespace {
 
 constexpr uintptr_t kSlotRva = 0x1705D08;   // PlayerFppVis vtable +1705498, slot 270 (+2160) - Steam
-constexpr uintptr_t kGateRva = 0xC8ADE0;    // the stand-rotation gate the slot holds - Steam
+constexpr uintptr_t kGateRva = 0xC8ADE0;    // the stand-rotation gate the slot holds - Steam (Epic: +C8A280, allowlist family 16)
+constexpr uintptr_t kSlotOff = 270 * 8;     // slot 270 in the vtable (+2160): Steam +1705498 + 2160 = kSlotRva; Epic by RTTI
+                                            // (+17040D8 -> +1704948, read from the Epic file 2026-12-13, trace 20261213_1750_epic_six_port)
 constexpr float     kStickTurn = 0.20f;     // the right stick |x| that counts as a stick turn (the S-60 check's own test)
 
 using GateFn = bool(__fastcall*)(void* vis);
@@ -44,46 +47,19 @@ bool g_done = false;
 int  g_tries = 0;
 constexpr int kMaxTries = 30;
 
-volatile LONG g_overrides = 0;   // stick-turn episodes in which the game asked for the hold and was answered no
-volatile LONG g_wasOverriding = 0;
-
 uintptr_t ReadP(uintptr_t a)
 {
     __try { return *reinterpret_cast<const volatile uintptr_t*>(a); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
-float PitchOf(void* vis)
-{
-    __try {
-        const uintptr_t player = *reinterpret_cast<const uintptr_t*>(static_cast<char*>(vis) + 80);
-        return player ? *reinterpret_cast<const float*>(player + 4464) : 0.0f;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0.0f;
-    }
-}
-
+// (the per-episode STICK TURN line, its episode flag and the pitch read only it used were cut for 1.2, trace 20261213_2130)
 bool __fastcall StandRotHook(void* vis)
 {
     const bool game = g_orig(vis);   // the game's answer first - outside any __try
-    if (!game) {
-        InterlockedExchange(&g_wasOverriding, 0);
-        return false;
-    }
+    if (!game) { return false; }
     float sx = 0.0f, sy = 0.0f;
     const bool turning = GetControllerStick(kRightHand, sx, sy) && (sx > kStickTurn || sx < -kStickTurn);
-    if (!turning) {
-        InterlockedExchange(&g_wasOverriding, 0);
-        return true;
-    }
-    if (InterlockedExchange(&g_wasOverriding, 1) == 0) {
-        const LONG k = InterlockedIncrement(&g_overrides);
-        if (k <= 20) {
-            // [PROBE: PELVISTURN] gate=none (always on)  site=HEADSET  log-only=yes
-            LOG("pelvisturn: [PELVISTURN] STICK TURN #%ld looking down - the game asked the lower body to hold (look pitch %+.1f deg, "
-                "<= -35), answered NO: the pelvis follows the body at once (right stick x %+.2f)%s", k, PitchOf(vis), sx,
-                k == 20 ? " | LAST line of this kind" : "");
-        }
-    }
+    if (!turning) { return true; }
     return false;
 }
 
@@ -95,21 +71,37 @@ void PelvisTurnInstall()
     const uintptr_t gd = reinterpret_cast<uintptr_t>(GetModuleHandleA("gamedll_x64_rwdi.dll"));
     if (!gd) { return; }   // not mapped yet - the 1 Hz caller retries
     const char* build = "Steam (the DEV tree carries Steam rvas only)";
+    uintptr_t slot = gd + kSlotRva;
+    uintptr_t want = gd + kGateRva;
 #if defined(DLVR_PELVISTURN_HAVE_BUILDRVA)
     const ::dlvr::buildrva::Build b = ::dlvr::buildrva::ModuleBuild(::dlvr::buildrva::kGamedll);
     if (b == ::dlvr::buildrva::kNotLoaded) { return; }
     build = ::dlvr::buildrva::BuildName(b);
-    if (b != ::dlvr::buildrva::kSteam) {
+    if (b != ::dlvr::buildrva::kSteam && b != ::dlvr::buildrva::kEgl) {
         g_done = true;
         // [PROBE: PELVISTURN] gate=none (always on)  site=FLAT  log-only=yes
-        LOG("pelvisturn: [PELVISTURN] REFUSED - the gamedll is the %s build; only the Steam rvas are known (no Epic row yet). Looking "
+        LOG("pelvisturn: [PELVISTURN] REFUSED - the gamedll is the %s build; only the Steam and Epic (EGL) builds are known. Looking "
             "down, the lower body keeps the game's delayed turn.", build);
         return;
     }
+    if (b == ::dlvr::buildrva::kEgl) {
+        // The Epic build: the slot is .rdata with no code reference, so it is found by the class's RTTI - ONCE (three scans of the
+        // module's data; the 1 Hz retries reuse it). The gate it must hold comes from the allowlist; the check below compares them.
+        static uintptr_t s_vt = 0;
+        static int s_stage = -2;
+        if (s_stage == -2) { s_vt = RttiFindVtable(gd, ".?AVPlayerFppVis@@", 0, &s_stage); }
+        if (!s_vt) {
+            g_done = true;
+            // [PROBE: PELVISTURN] gate=none (always on)  site=FLAT  log-only=yes
+            LOG("pelvisturn: [PELVISTURN] REFUSED - the EGL build's PlayerFppVis vtable was not found by RTTI (stage %d). Nothing "
+                "written; looking down, the lower body keeps the game's delayed turn.", s_stage);
+            return;
+        }
+        slot = s_vt + kSlotOff;
+        want = gd + ::dlvr::buildrva::Gd(kGateRva);
+    }
 #endif
     ++g_tries;
-    const uintptr_t slot = gd + kSlotRva;
-    const uintptr_t want = gd + kGateRva;
     const uintptr_t have = ReadP(slot);
     if (have != want) {
         if (have == reinterpret_cast<uintptr_t>(&StandRotHook)) { g_done = true; return; }

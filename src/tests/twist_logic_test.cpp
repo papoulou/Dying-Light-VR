@@ -167,6 +167,22 @@ void TwistWithSmallSwingCounts()
     CHECK(w.Peak(0.15).rightDeg > 55.0f);
 }
 
+// F5b stage 3 build 2: the gate is twisted by the hand that HOLDS the gun. The twist is about the grip's own Z, which runs forward through either fist: a left
+// controller held any way round reads a turn to the right as right (no sign of its own for the left hand).
+void EitherHandReadsTheSameWay()
+{
+    const float holds[3][4] = { { 0, 0, 0, 1 }, { 0.2588190f, 0, 0, 0.9659258f }, { 0, 0.3826834f, 0, 0.9238795f } };   // level, tipped up 30, turned 45
+    for (const auto& h : holds) {
+        TwistWindow w;
+        for (int i = 0; i <= 8; ++i) {   // 40 deg to the right about the hand's own Z
+            const float a = -5.0f * static_cast<float>(i) * 3.14159265f / 360.0f, z = std::sin(a), c = std::cos(a);
+            const float q[4] = { h[0] * c + h[1] * z, h[1] * c - h[0] * z, h[2] * c + h[3] * z, h[3] * c - h[2] * z };
+            w.Push(q, 0.01 * i);
+        }
+        CHECK(w.Peak(0.15).rightDeg > 38.0f && w.Peak(0.15).leftDeg < 1.0f);
+    }
+}
+
 }  // namespace
 
 int main()
@@ -180,6 +196,7 @@ int main()
     RUN(OutAndBackStillPeaks);
     RUN(BigSwingIsNotATwist);
     RUN(TwistWithSmallSwingCounts);
+    RUN(EitherHandReadsTheSameWay);
     std::printf("twist_logic_test: %d failure(s)\n", g_fail);
     return g_fail;
 }

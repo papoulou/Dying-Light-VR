@@ -8,7 +8,7 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <AssemblyName>Dying-Light-VR-Portable</AssemblyName>
     <RootNamespace>Harran</RootNamespace>
-    <Version>2.4.1</Version>
+    <Version>2.5.0</Version>
     <NuGetAudit>false</NuGetAudit>
     <DebugType>none</DebugType>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -19,8 +19,8 @@
     <PackageReference Include="Avalonia.HarfBuzz" Version="12.1.4" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4" />
     <Compile Include="../Deploy.cs" />
-    <Compile Include="../../b/portable24/Hash.cs" />
-    <EmbeddedResource Include="../../b/portable24/payload.zip" LogicalName="payload" />
+    <Compile Include="../../b/portable25/Hash.cs" />
+    <EmbeddedResource Include="../../b/portable25/payload.zip" LogicalName="payload" />
     <AvaloniaResource Include="Cover.png" />
   </ItemGroup>
 </Project>

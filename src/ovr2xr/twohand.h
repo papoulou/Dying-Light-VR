@@ -73,7 +73,14 @@ void TwoHandFeedPlaced(bool haveRight, const float rightDrawn[9], const float ri
                        const float hl34[12], const char* hlName, bool haveLeft, const float leftGripWorld[3],
                        bool haveBarrel, const float barrelWorld[3],
                        bool haveLeftDrawn, const float leftDrawn[9], const float leftAchieved[3],
-                       bool haveHolder, const float holder34[12]);
+                       bool haveHolder, const float holder34[12], bool supportRight, bool haveMirror, const float mirror34[12]);
+// supportRight / haveMirror / mirror34 (F5b stage 2, trace 20261212_1030): a GUN is wielded in the LEFT hand - then every `right*` argument
+// above is the LEFT (gun) hand's snapshot, every `left*` one the RIGHT support hand's, and mirror34 = the gun's "Holder" (else "holder_0")
+// world, the plane the support hold is mirrored on. supportRight false = the other two are not read.
+// The support side TwoHandFeedPlaced latched last: true = the RIGHT hand supports a gun wielded LEFT. One bool test + one volatile load.
+bool TwoHandSupportRight();
+// The same as SolveArmIk's arm index (0 = right, 1 = left): the arm a two-hand hold pins.
+int TwoHandSupportArm();
 // ClampWristSwing's overflow in effect for this solve (twohand::WristOverflowDeg): rig_wrist_overflow_deg, or while
 // two-handing the larger rig_two_hand_wrist_overflow_deg. One interlocked read.
 float TwoHandWristOverflow();
@@ -84,6 +91,9 @@ float TwoHandPinnedReach(float mapped, float raw, float t);
 // changed; wristPos = the wrist target that puts the DRAWN l_handholder - or with rig_two_hand_palm=1 the palm centre - on
 // holderl (the caller blends T toward it by *t). post =
 // the rotation SolveArmIk post-multiplies onto the commanded hand (authored rest x CorrectHandLocal dials).
+// F5b stage 2: called by the SUPPORT arm's solve (TwoHandSupportArm). While that is the RIGHT one, the first two arguments are the LEFT
+// (gun) hand's snapshot, grip / post / cWorld this right arm's own, and hh12 STAYS the LEFT authored l_handholder (twohand_mirror.h
+// PinRight mirrors it; the right's own sits 3.9 mm off).
 bool TwoHandLeftPin(const float rightDrawn[9], const float rightAchieved[3], const float* hh12, const float grip[9],
                     const float post[9], float cWorld[9], float wristPos[3], float* t);
 // Around SolveArmIk's one ClampWristSwing call: counts per arm while gripping. excess4 = degrees asked past each final

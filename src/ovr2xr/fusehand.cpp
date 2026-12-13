@@ -55,7 +55,7 @@ constexpr size_t    kCanExecSlotOff = 1048;     // vfunc +1048 = +A57710 CanExec
 constexpr int       kStateOn = 3, kStateOffV = 4;
 constexpr int       kActionTurnOn = 14;         // +A575B0: state 4 -> 14 (TurnOn), state 3 -> 15
 constexpr float     kGrip = 0.5f;               // ovr2xr.cpp's vr_grip threshold (lidhand.cpp kGrip)
-constexpr float     kReachM = 0.20f;            // the hand's grip point within this of a fuse takes it (the lids' edge reach, kLidEdgeReachM)
+constexpr float     kReachM = 0.25f;            // the hand's grip point within this of a fuse takes it (Jay 2026-12-09 "0.25 m"; was 0.20 = the lids' edge reach)
 constexpr float     kPullOutM = 0.10f;          // a held fuse in a socket: the hand this far from where it was at the snap -> out again (my call)
 constexpr ULONGLONG kTurnRetryMs = 1000;        // a TurnOn call that left the panel OFF waits this long before the next (my call)
 constexpr int       kMaxCache = 4;              // panels kept at once (two are never within a few m of each other)
@@ -160,6 +160,7 @@ struct FuseHandState {   // not "Hand": controllers.h's enum dlvr::Hand
     float snapPos[3] = {};         // the grip point when the fuse went into / was taken in its socket
     float rPrev[9] = {};           // the holder's rotation last tick (the twist's per-tick roll)
     bool  haveRPrev = false;
+    bool  prevZone = false;        // a takeable fuse was in reach last tick (the entry tick's edge); held true while holding a fuse
 };
 FuseHandState g_h[2];
 
@@ -778,6 +779,8 @@ void FuseHandTick(const bool padOwned[2], const bool lidOwns[2])
                         if (haveHw[side]) { for (int k = 0; k < 3; ++k) { H.snapPos[k] = hw[side][k]; } }
                         RotOf(D[side], H.rPrev);
                         H.haveRPrev = true;
+                        // the snap pulse (Jay 2026-12-09 "Snap into socket"; trace 20261209_1745)
+                        if (RigTwoHandHaptic > 0.0f) { PulseController(side == 0 ? kRightHand : kLeftHand, RigTwoHandHaptic * 0.6f, 25); }
                         // [PROBE: FUSEHAND] gate=lid_by_hand  site=HEADSET  log-only=no
                         LOG("fusehand: [FUSEHAND] INSERT %s hand: fuse %d of %s into socket %d (%.1f mm from its seat) - twist it in",
                             kSideName[side], H.fuse + 1, fh::kPanels[P.row].name, sock + 1,
@@ -803,7 +806,12 @@ void FuseHandTick(const bool padOwned[2], const bool lidOwns[2])
                         const float n = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
                         if (n > 1e-6f) {
                             for (float& c : a) { c /= n; }
+                            const float before = F.twistDeg;
                             F.twistDeg = fh::AdvanceTwist(F.twistDeg, RollAbout(rNow, H.rPrev, a), S.twistSign);
+                            // a tick every 30 deg screwed in (Jay 2026-12-09 "Twist ticks"); 90 = the seat buzz below
+                            if (fh::TwistTick(before, F.twistDeg) && RigTwoHandHaptic > 0.0f) {
+                                PulseController(side == 0 ? kRightHand : kLeftHand, RigTwoHandHaptic * 0.35f, 15);
+                            }
                         }
                     }
                     for (int k = 0; k < 9; ++k) { H.rPrev[k] = rNow[k]; }
@@ -823,6 +831,7 @@ void FuseHandTick(const bool padOwned[2], const bool lidOwns[2])
                 }
             }
             busy = H.panel >= 0;
+            H.prevZone = true;   // holding (or just let go): no entry tick for the fuse that goes back onto the box
         }
         if (H.panel < 0 && haveHw[side]) {
             // the nearest takeable fuse (resting, or in a socket not seated; not in the other hand) on an OFF, ready panel
@@ -844,15 +853,24 @@ void FuseHandTick(const bool padOwned[2], const bool lidOwns[2])
                 }
             }
             busy = bi >= 0;
+            // the entry tick: a takeable fuse came into reach (Jay 2026-12-09 "Entering grab reach"; the lids' entry-buzz shape)
+            if (busy && !H.prevZone && RigTwoHandHaptic > 0.0f) {
+                PulseController(side == 0 ? kRightHand : kLeftHand, RigTwoHandHaptic * 0.35f, 15);
+            }
+            H.prevZone = busy;
             if (edge && bi >= 0 && !padOwned[side] && !lidOwns[side] && haveD[side]) {
                 Panel& P = g_p[bi];
                 float PW[12];
                 if (SafeParentWorld(P.obj, P.bone[bk], PW)) {
                     const float* L = P.wrote[bk] ? P.last[bk] : fh::kPanels[P.row].restLocal[bk];
-                    float W[12], Di[12];
-                    lh::Compose34(PW, L, W);
-                    lh::InvRigid34(D[side], Di);
-                    lh::Compose34(Di, W, H.rel);
+                    // Jay's posed hold (trace 20261209_1950): the fuse goes INTO the hand at his spot; no row -> today's grab offset
+                    const bool posed = LidHandFuseHold(side, H.rel);
+                    if (!posed) {
+                        float W[12], Di[12];
+                        lh::Compose34(PW, L, W);
+                        lh::InvRigid34(D[side], Di);
+                        lh::Compose34(Di, W, H.rel);
+                    }
                     H.panel = bi;
                     H.fuse = bk;
                     P.owner[bk] = side;
@@ -863,8 +881,9 @@ void FuseHandTick(const bool padOwned[2], const bool lidOwns[2])
                     H.haveRPrev = true;
                     busy = true;
                     // [PROBE: FUSEHAND] gate=lid_by_hand  site=HEADSET  log-only=no
-                    LOG("fusehand: [FUSEHAND] GRAB %s hand: fuse %d of %s (%.3f m from the grip) - %s", kSideName[side], bk + 1,
-                        fh::kPanels[P.row].name, bd, inSock ? "in its socket, keep twisting" : "off the box, carried");
+                    LOG("fusehand: [FUSEHAND] GRAB %s hand: fuse %d of %s (%.3f m from the grip) - %s | %s", kSideName[side], bk + 1,
+                        fh::kPanels[P.row].name, bd, inSock ? "in its socket, keep twisting" : "off the box, carried",
+                        posed ? "held in Jay's posed hold (dlvr_fuse_hold)" : "*** NO HOLD ROW - kept its grab offset ***");
                 }
             } else if (edge && bi >= 0) {
                 static LONG s_owned = 0;

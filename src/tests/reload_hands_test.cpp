@@ -256,8 +256,8 @@ void CrossbowRowNotReachedByOtherFamilies()
 static_assert(kCarryRowsCount == 1, "reload_hand_poses.inc: 1 carry row (the crossbow bolt fist, Jay's A2)");
 
 // the generated table's sizes: a regeneration that drops a row fails the BUILD of this test (compile-time constants)
-static_assert(kRackRowsCount == 17, "reload_hand_poses.inc: 17 rack rows (4 pistol meshes + 2 SMG prefixes + 7 rifle meshes + "
-                                    "the Commando's right handle + 3 crossbow meshes)");
+static_assert(kRackRowsCount == 27, "reload_hand_poses.inc: 27 rack rows (4 pistol meshes + 2 SMG prefixes + 7 rifle meshes + "
+                                    "the Commando's right handle + 3 crossbow meshes + 10 right-hand '+r' rows, last)");
 static_assert(kMagRowsCount == 20, "reload_hand_poses.inc: 20 mag rows (Jay's approved holds, by mesh: 4 pistol + 5 SMG + 8 rifle "
                                    "+ the Desert Eagle, the toy gun's can, the grenade launcher's drum - 2026-11-09)");
 static_assert(kPullRowsCount == 6, "reload_hand_poses.inc: 6 pull-out rows (4 pistol E1F + the Desert Eagle + the toy gun's can)");

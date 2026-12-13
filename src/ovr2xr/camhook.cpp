@@ -29,6 +29,7 @@
 #include "dlgview.h"    // DlgViewInstall - a dialogue's view gets the cam_eye_* offset it gets on foot (INV-619)
 #include "boltwheel.h"  // BoltWheelInstall - the crossbow bolt wheel from the bolt holster (INV-678)
 #include "invkeep.h"    // InvKeepInstall - the inventory keeps its built list between unchanged opens (INV-526 addendum 2026-11-14)
+#include "weaponfx.h"   // WeaponFxInstall - a held weapon's elemental effects follow the placed weapon (trace 20261211_1603)
 #include "buggywheel.h" // BuggyWheelInstall - the buggy's key + gripped wheel (INV-716)
 #include "vehpick_logic.h"   // RdVehPick's held entry (tests/vehpick_logic_test.cpp)
 #include "cinlook.h"    // CinLookInstall - a cutscene's wanted look stops feeding the head yaw back (INV-620 (a))
@@ -5855,6 +5856,9 @@ DWORD WINAPI Thread(LPVOID)
         // Inventory keep-built (invkeep.cpp, INV-526 addendum 2026-11-14): two call-site rewrites + three vtable slot swaps, once;
         // retried here until the gamedll is mapped. A fix, no key.
         dlvr::InvKeepInstall();
+        // The weapon effects follow the placed weapon (weaponfx.cpp, trace 20261211_1603): one call-site rewrite, once; retried here
+        // until both DLLs are mapped. Under item_place_rel; refused by name otherwise. COST: one bool test once installed.
+        dlvr::WeaponFxInstall();
         dlvr::BuggyWheelInstall();   // buggy_hand_steer - the key + the gripped wheel (plan 2026-11-10-buggy-wheel-and-key)
         // The cutscene look (cinlook.cpp, INV-620 (a)) and side bars (cinbars.cpp, (b)): one vtable slot swap each, once; retried here
         // until the gamedll is mapped.

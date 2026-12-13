@@ -2,17 +2,17 @@
 from pathlib import Path
 import hashlib, sys, zipfile
 base = Path(__file__).resolve().parents[1]
-out = base / "b/portable24"
+out = base / "b/portable25"
 out.mkdir(parents=True, exist_ok=True)
 raw = Path(sys.argv[1]).read_bytes()
-if hashlib.sha256(raw).hexdigest() != "41e07c0f98535e53cbca8bba24436b816fc779d28a9d23586a64a6362a39750f":
-    raise SystemExit("Expected the original portable v2.4.1 EXE")
-payload = raw[10027764:10027764 + 121887155]
+if hashlib.sha256(raw).hexdigest() != "654949e1aa20eba7b9bb710e1665544f0ab9e3891ca7559c815d5f2b5a0fec82":
+    raise SystemExit("Expected the original portable v2.5.0 EXE")
+payload = raw[10028804:10028804 + 123532290]
 digest = hashlib.sha256(payload).hexdigest()
-if digest != "323ed341eab8dfbcc8b262520f8dbb1ba27bb5aeaa92accd5b21ea48a17ebd40":
+if digest != "cae30ac54407adea20bd64dae430a6247b8edb418da76993b845443dc51895a5":
     raise SystemExit("Payload checksum mismatch")
 (out / "payload.zip").write_bytes(payload)
 with zipfile.ZipFile(out / "payload.zip") as z:
     if z.testzip() is not None:
         raise SystemExit("Invalid payload")
-(out / "Hash.cs").write_text('static class Seal { public const int Count=152; public const string Hash="'+digest+'"; }')
+(out / "Hash.cs").write_text('static class Seal { public const int Count=158; public const string Hash="'+digest+'"; }')

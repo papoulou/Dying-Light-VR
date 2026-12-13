@@ -246,7 +246,9 @@ bool CalibScreenRender(XrSpace viewSpace, XrSpace appSpace, XrTime time, XrCompo
                 const Hand h = side ? kLeftHand : kRightHand;
                 // ControllerGripPoseValid = located THIS frame; GetControllerGripPose alone only fails if never located
                 // (controllers.h) - a stale pose must read "not tracked", never be sampled (Review Focus 1).
-                if (!ControllerGripPoseValid(h) || !GetControllerGripPose(h, gp) || !CalibGripEmptyHand(side, grip)) {
+                // GetControllerGripPoseBase (trace 20261209_1048_weapon_grip_offset): no per-weapon part - a held weapon's offset is
+                // never baked into arm_fit.
+                if (!ControllerGripPoseValid(h) || !GetControllerGripPoseBase(h, gp) || !CalibGripEmptyHand(side, grip)) {
                     ArmFitNoteRawUntracked(side);
                     continue;
                 }

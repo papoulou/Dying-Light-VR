@@ -351,8 +351,316 @@ static void fast_idle_does_nothing()
     CHECK(s.ev == FastEv::None && !s.writeRelease);
 }
 
+// ---- The grip as a second arming source (plan 2026-12-11-weapon-throw-catch Task 3; spec §6.1 / §6.5) ----
+
+static Params PG(bool grip = true)
+{
+    Params p = P();
+    p.gripEnable = grip;
+    return p;
+}
+
+// Trigger up, hand BELOW the RT throw's height line (the grip ignores it), grip as given.
+static Input GIn(double t, float grip, unsigned pressId, bool free, bool flag)
+{
+    Input i = In(t, 0.0f, kLow, flag);
+    i.gripOk = true;
+    i.grip = grip;
+    i.gripPressId = pressId;
+    i.gripPressFree = free;
+    return i;
+}
+
+// Drives a grip press (id 1, free) Idle -> Readying -> Ready. Returns the time of the READY frame.
+static double GripToReady(Machine& m, double t)
+{
+    Step s = m.Update(GIn(t, 1.0f, 1, true, false), PG());
+    CHECK(s.ev == Event::Readying);
+    CHECK(s.sendReady);
+    CHECK(s.src == Source::Grip);
+    t += kDt;
+    s = m.Update(GIn(t, 1.0f, 1, true, true), PG());
+    CHECK(s.ev == Event::Ready);
+    CHECK(s.src == Source::Grip);
+    return t;
+}
+
+static void GripArm_FreePressWithMelee_Readies()
+{
+    Machine m;
+    GripToReady(m, 0.0);
+    CHECK(m.state() == State::Ready);
+}
+
+static void GripArm_PressNotFree_NeverArms()
+{
+    Machine m;
+    for (int i = 0; i < 20; ++i) {
+        const Step s = m.Update(GIn(i * kDt, 1.0f, 1, false, false), PG());
+        CHECK(!s.sendReady);
+        CHECK(s.ev == Event::None);
+    }
+    CHECK(m.state() == State::Idle);
+}
+
+static void GripArm_PressStartedBeforeMelee_NeverArms()
+{
+    Machine m;
+    double t = 0.0;
+    Input i = GIn(t, 1.0f, 1, true, false);
+    i.meleeInHand = false;                     // e.g. drawing from a holster with this press
+    Step s = m.Update(i, PG());
+    CHECK(s.ev == Event::None);
+    for (int k = 0; k < 10; ++k) {             // the weapon is now in hand, the same press still held
+        t += kDt;
+        s = m.Update(GIn(t, 1.0f, 1, true, false), PG());
+        CHECK(!s.sendReady);
+        CHECK(s.ev == Event::None);
+    }
+    t += kDt;
+    s = m.Update(GIn(t, 0.0f, 1, true, false), PG());   // let go
+    CHECK(s.ev == Event::None);
+    t += kDt;
+    s = m.Update(GIn(t, 1.0f, 2, true, false), PG());   // a NEW press with the weapon in hand arms
+    CHECK(s.ev == Event::Readying);
+}
+
+static void GripArm_Disabled_NeverArms()
+{
+    Machine m;
+    for (int i = 0; i < 20; ++i) {
+        const Step s = m.Update(GIn(i * kDt, 1.0f, 1, true, false), PG(false));
+        CHECK(!s.sendReady);
+        CHECK(s.ev == Event::None);
+    }
+}
+
+static void GripArm_IgnoresHeightLine()
+{
+    Machine m;
+    const Step s = m.Update(GIn(0.0, 1.0f, 1, true, false), PG());   // GIn puts the hand at kLow
+    CHECK(s.ev == Event::Readying);
+}
+
+static void GripLetGo_Fast_Throws()
+{
+    Machine m;
+    double t = GripToReady(m, 0.0);
+    t += kDt;
+    m.Update(WithFwd(GIn(t, 1.0f, 1, true, true), 2.5f), PG());
+    t += kDt;
+    const Step s = m.Update(WithFwd(GIn(t, 0.0f, 1, true, true), 2.5f), PG());
+    CHECK(s.ev == Event::Throw);
+    CHECK(s.sendThrow);
+    CHECK(s.src == Source::Grip);
+    CHECK(s.state == State::Holdoff);
+}
+
+static void GripLetGo_Slow_Cancels()
+{
+    Machine m;
+    double t = GripToReady(m, 0.0);
+    t += kDt;
+    const Step s = m.Update(WithFwd(GIn(t, 0.0f, 1, true, true), 1.0f), PG());
+    CHECK(s.ev == Event::Cancel);
+    CHECK(s.sendCancel);
+    CHECK(!s.sendThrow);
+    CHECK(s.src == Source::Grip);
+}
+
+static void GripLetGo_StaleVelocity_Cancels()
+{
+    Machine m;
+    double t = GripToReady(m, 0.0);
+    t += kDt;
+    m.Update(WithFwd(GIn(t, 1.0f, 1, true, true), 3.0f), PG());
+    const double fwdAt = t;
+    t = fwdAt + 110.0;                                    // 110 ms > the grip's 100 ms peak window, no newer velocity
+    const Step s = m.Update(GIn(t, 0.0f, 1, true, true), PG());
+    CHECK(s.ev == Event::Cancel);
+    CHECK(!s.sendThrow);
+}
+
+// ---- The grip let-go: forward OR upward, the fastest in the last 100 ms (Jay 2026-12-11 after RUN GT1: "Yes, forward or upward,
+// fastest in last 100 ms") ----
+
+static Input WithFU(Input i, float fwd, float up)
+{
+    i.fwdValid = true;
+    i.fwdSpeed = fwd;
+    i.upSpeed = up;
+    return i;
+}
+
+// From READY, frames every kDt with the given (fwd, up) until the let-go frame, which carries (relFwd, relUp).
+static Step GripStroke(const float* fwd, const float* up, int n, float relFwd, float relUp)
+{
+    Machine m;
+    double t = GripToReady(m, 0.0);
+    for (int k = 0; k < n; ++k) {
+        t += kDt;
+        m.Update(WithFU(GIn(t, 1.0f, 1, true, true), fwd[k], up[k]), PG());
+    }
+    t += kDt;
+    return m.Update(WithFU(GIn(t, 0.0f, 1, true, true), relFwd, relUp), PG());
+}
+
+static void GripLetGo_UpwardToss_Throws()
+{
+    const float fwd[] = { 0.0f, 0.0f, 0.0f };
+    const float up[] = { 3.0f, 5.0f, 4.0f };
+    const Step s = GripStroke(fwd, up, 3, 0.0f, 0.5f);   // the hand slows at the let-go, as RUN GT1's cancels did
+    CHECK(s.ev == Event::Throw);
+    CHECK(s.sendThrow);
+    CHECK(s.relValid);
+    CHECK(s.relSpeed > 4.99f && s.relSpeed < 5.01f);       // the peak, not the let-go frame
+}
+
+static void GripLetGo_PeakWithin100ms_Throws()
+{
+    // RUN GT1 press #8: 9.54 m/s 32 ms before the let-go, -1.59 forward AT the let-go
+    const float fwd[] = { 9.5f, 2.0f, -1.0f };
+    const float up[] = { 0.0f, 0.0f, 0.0f };
+    const Step s = GripStroke(fwd, up, 3, -1.59f, 0.0f);
+    CHECK(s.ev == Event::Throw);
+    CHECK(s.relSpeed > 9.49f && s.relSpeed < 9.51f);
+    CHECK(s.relAgeMs > 3.0f * kDt - 0.5f && s.relAgeMs < 3.0f * kDt + 0.5f);   // the peak's age at the let-go
+}
+
+static void GripLetGo_PeakOlderThan100ms_Cancels()
+{
+    Machine m;
+    double t = GripToReady(m, 0.0);
+    t += kDt;
+    m.Update(WithFU(GIn(t, 1.0f, 1, true, true), 8.0f, 0.0f), PG());
+    const double fastAt = t;
+    while (t < fastAt + 101.0) {                           // slow frames until the fast one is > 100 ms old
+        t += kDt;
+        m.Update(WithFU(GIn(t, 1.0f, 1, true, true), 0.5f, 0.0f), PG());
+    }
+    t += kDt;
+    const Step s = m.Update(WithFU(GIn(t, 0.0f, 1, true, true), 0.5f, 0.0f), PG());
+    CHECK(s.ev == Event::Cancel);
+    CHECK(!s.sendThrow);
+}
+
+static void GripLetGo_Downward_Cancels()
+{
+    const float fwd[] = { 0.0f, 0.0f, 0.0f };
+    const float up[] = { -6.0f, -8.0f, -6.0f };
+    const Step s = GripStroke(fwd, up, 3, 0.0f, -6.0f);
+    CHECK(s.ev == Event::Cancel);
+    CHECK(!s.sendThrow);
+}
+
+static void GripLetGo_Backward_Cancels()
+{
+    const float fwd[] = { -6.0f, -8.0f, -6.0f };
+    const float up[] = { 0.0f, 0.0f, 0.0f };
+    const Step s = GripStroke(fwd, up, 3, -6.0f, 0.0f);
+    CHECK(s.ev == Event::Cancel);
+}
+
+static void GripLetGo_DiagonalCountsBoth()
+{
+    // 1.5 forward + 1.5 up = 2.12 m/s along the stroke: over the 2.0 gate, though neither part alone is
+    const float fwd[] = { 1.5f };
+    const float up[] = { 1.5f };
+    const Step s = GripStroke(fwd, up, 1, 1.5f, 1.5f);
+    CHECK(s.ev == Event::Throw);
+    CHECK(s.relSpeed > 2.11f && s.relSpeed < 2.13f);
+}
+
+static void GripLetGo_UpAndBackCountsTheUpOnly()
+{
+    // up 1.8 + back 5: the back part counts 0, so 1.8 < 2.0 cancels
+    const float fwd[] = { -5.0f };
+    const float up[] = { 1.8f };
+    const Step s = GripStroke(fwd, up, 1, -5.0f, 1.8f);
+    CHECK(s.ev == Event::Cancel);
+}
+
+static void TriggerLetGo_UpwardStillCancels()
+{
+    // The RT throw keeps forward-at-the-let-go: a fast upward let-go of the trigger cancels.
+    Machine m;
+    double t = ToReady(m, 0.0);
+    t += kDt;
+    m.Update(WithFU(In(t, 1.0f, kHigh, true), 0.0f, 6.0f), PG());
+    t += kDt;
+    const Step s = m.Update(WithFU(In(t, 0.0f, kHigh, true), 0.0f, 6.0f), PG());
+    CHECK(s.ev == Event::Cancel);
+    CHECK(!s.sendThrow);
+}
+
+static void TwoSources_OnlyArmedSourceReleases()
+{
+    Machine m;
+    double t = GripToReady(m, 0.0);
+    t += kDt;
+    Input i = WithFwd(GIn(t, 1.0f, 1, true, true), 4.0f);
+    i.trigger = 1.0f;                                     // trigger pulled while the grip holds the throw
+    Step s = m.Update(i, PG());
+    CHECK(s.ev == Event::None);
+    t += kDt;
+    i = WithFwd(GIn(t, 1.0f, 1, true, true), 4.0f);      // trigger let go fast: not the armed source
+    s = m.Update(i, PG());
+    CHECK(s.ev == Event::None);
+    CHECK(!s.sendThrow);
+    CHECK(!s.sendCancel);
+    CHECK(m.state() == State::Ready);
+    t += kDt;
+    s = m.Update(WithFwd(GIn(t, 0.0f, 1, true, true), 4.0f), PG());   // the grip's let-go decides
+    CHECK(s.ev == Event::Throw);
+    CHECK(s.src == Source::Grip);
+}
+
+// The existing trigger scenarios with the grip disabled (and squeezed, free) give the same Step stream as with no grip input at all.
+static void TriggerPath_Unchanged_WhenGripDisabled()
+{
+    Machine a, b;
+    double t = 0.0;
+    const float trig[] = { 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.55f, 0.35f, 0.2f, 0.0f, 1.0f, 1.0f, 0.0f };
+    const bool flag[] = { false, true, true, false, false, false, true, true, true, true, false, false, false, false };
+    const float fwd[] = { 0.0f, 3.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.2f, 0.2f, 0.2f, 0.2f, 0.0f, 5.0f, 5.0f, 5.0f };
+    for (int k = 0; k < 14; ++k) {
+        t += 100.0;                                       // spans the 300 ms hold-off
+        Input i = WithFwd(In(t, trig[k], kHigh, flag[k]), fwd[k]);
+        Input g = i;
+        g.gripOk = true;
+        g.grip = 1.0f;
+        g.gripPressId = 7;
+        g.gripPressFree = true;
+        const Step sa = a.Update(i, P());
+        const Step sb = b.Update(g, PG(false));
+        CHECK(sa.ev == sb.ev);
+        CHECK(sa.state == sb.state);
+        CHECK(sa.sendReady == sb.sendReady && sa.sendCancel == sb.sendCancel && sa.sendThrow == sb.sendThrow);
+        CHECK(sa.muteSwing == sb.muteSwing);
+        CHECK(sb.src != Source::Grip);
+    }
+}
+
 int main()
 {
+    GripArm_FreePressWithMelee_Readies();
+    GripArm_PressNotFree_NeverArms();
+    GripArm_PressStartedBeforeMelee_NeverArms();
+    GripArm_Disabled_NeverArms();
+    GripArm_IgnoresHeightLine();
+    GripLetGo_Fast_Throws();
+    GripLetGo_Slow_Cancels();
+    GripLetGo_StaleVelocity_Cancels();
+    GripLetGo_UpwardToss_Throws();
+    GripLetGo_PeakWithin100ms_Throws();
+    GripLetGo_PeakOlderThan100ms_Cancels();
+    GripLetGo_Downward_Cancels();
+    GripLetGo_Backward_Cancels();
+    GripLetGo_DiagonalCountsBoth();
+    GripLetGo_UpAndBackCountsTheUpOnly();
+    TriggerLetGo_UpwardStillCancels();
+    TwoSources_OnlyArmedSourceReleases();
+    TriggerPath_Unchanged_WhenGripDisabled();
     fast_backdate();
     fast_waits_for_start_then_launch_then_releases();
     fast_start_and_release_same_frame();

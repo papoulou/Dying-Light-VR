@@ -31,11 +31,14 @@
 
 #define LOG(...) ::dlvr::LogTo("dlvr_ovr2xr.log", __VA_ARGS__)
 
+// The Epic (EGL) build: +110D890 is on tools/egl_allowlist.tsv (family 16, exact: +110CD20; trace 20261213_1750_epic_six_port).
+// The head check below reads the LOADED build's address; the detour is handed the STEAM address - InstallSingleGameDetour moves an
+// allowlisted one itself (buildrva::Abs), so it is never translated twice. The DEV tree has no buildrva.h: Steam only.
 #if __has_include("../common/buildrva.h")
 #include "../common/buildrva.h"
-#define DLVR_PUMPSND_IS_EGL() (::dlvr::buildrva::ModuleBuild(::dlvr::buildrva::kGamedll) == ::dlvr::buildrva::kEgl)
+#define DLVR_PUMPSND_GD_RVA(rva) ::dlvr::buildrva::Gd(rva)
 #else
-#define DLVR_PUMPSND_IS_EGL() false
+#define DLVR_PUMPSND_GD_RVA(rva) (rva)
 #endif
 
 namespace dlvr {
@@ -134,41 +137,37 @@ bool PumpSoundInstall()
 {
     if (g_state != 0) { return g_state > 0; }
     g_state = -1;   // refused until proven otherwise
-    if (DLVR_PUMPSND_IS_EGL()) {
-        // [PROBE: PUMPSND] gate=manual_reload  site=FLAT  log-only=yes
-        LOG("pumpsound: [PUMPSND] REFUSED - the Epic (EGL) gamedll is loaded and +%X is not on tools/egl_allowlist.tsv; no address is "
-            "guessed. The pump keeps the game's own rack sound this launch.", static_cast<unsigned>(kSoundPlayRva));
-        return false;
-    }
     HMODULE gd = GetModuleHandleA("gamedll_x64_rwdi.dll");
     if (!gd) {
         // [PROBE: PUMPSND] gate=manual_reload  site=FLAT  log-only=yes
         LOG("pumpsound: [PUMPSND] REFUSED - gamedll_x64_rwdi.dll is not loaded; the pump keeps the game's own rack sound.");
         return false;
     }
-    const uintptr_t at = reinterpret_cast<uintptr_t>(gd) + kSoundPlayRva;
+    const uintptr_t loadedRva = DLVR_PUMPSND_GD_RVA(kSoundPlayRva);                   // +110CD20 on Epic, +110D890 otherwise
+    const uintptr_t at = reinterpret_cast<uintptr_t>(gd) + loadedRva;                  // the head check: the loaded build's address
+    const uintptr_t steamAt = reinterpret_cast<uintptr_t>(gd) + kSoundPlayRva;         // the detour: moved inside InstallDetour
     unsigned char got[16] = {};
     if (!HeadReadable(at, got) || memcmp(got, kSoundPlayHead, sizeof(got)) != 0) {
         // [PROBE: PUMPSND] gate=manual_reload  site=FLAT  log-only=yes
         LOG("pumpsound: [PUMPSND] REFUSED - gamedll +%X first 16 bytes %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X "
             "%02X %02X %02X do not match the Steam 97046bba head (48 8B C4 48 89 58 10 48 89 70 18 48 89 78 20 55) - a different gamedll "
             "build; nothing patched, the pump keeps the game's own rack sound.",
-            static_cast<unsigned>(kSoundPlayRva), got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7], got[8], got[9],
+            static_cast<unsigned>(loadedRva), got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7], got[8], got[9],
             got[10], got[11], got[12], got[13], got[14], got[15]);
         return false;
     }
     int attempts = 0;
-    if (!InstallSingleGameDetour(at, kSoundPlayHead, sizeof(kSoundPlayHead), reinterpret_cast<void*>(&PlayHook),
+    if (!InstallSingleGameDetour(steamAt, kSoundPlayHead, sizeof(kSoundPlayHead), reinterpret_cast<void*>(&PlayHook),
                                  reinterpret_cast<void**>(&g_playTrue), "pump rack sound", &attempts)) {
         // [PROBE: PUMPSND] gate=manual_reload  site=FLAT  log-only=yes
         LOG("pumpsound: [PUMPSND] REFUSED - the detour write at +%X was refused after %d attempt(s) (threads would not clear the "
-            "range); the pump keeps the game's own rack sound.", static_cast<unsigned>(kSoundPlayRva), attempts);
+            "range); the pump keeps the game's own rack sound.", static_cast<unsigned>(loadedRva), attempts);
         return false;
     }
     g_state = 1;
     // [PROBE: PUMPSND] gate=manual_reload  site=FLAT  log-only=yes
     LOG("pumpsound: [PUMPSND] DETOUR LIVE - AnimActionPlaySound2DExternal play slot +%X (16 bytes, %d attempt(s)); drops names starting "
-        "\"%s\" (case-insensitive) while a manual pump is held.", static_cast<unsigned>(kSoundPlayRva), attempts,
+        "\"%s\" (case-insensitive) while a manual pump is held.", static_cast<unsigned>(loadedRva), attempts,
         pumpsound::kSkipPrefix);
     return true;
 }

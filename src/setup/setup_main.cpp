@@ -57,6 +57,10 @@ const std::vector<std::string> kRetiredKeys = {
     "item_pose_clear_stale", "item_pose_test_target", "item_pose_test_elem", "item_pose_test_basis_deg",
     "item_pose_test_axis", "item_pose_test_offset_m", "item_local_test_m", "item_local_test_deg", "item_local_test_axis",
     "diag_basis_delta", "diag_item_dirty", "diag_item_parity", "diag_item_holder", "diag_item_xform", "diag_duck_probe",
+    // 2026-12-10 (trace 20261210_1440): the Multithrow marks baked on - Jay: "It shouldn't be a menu toggle either, just bake it"
+    "inworld_throw_marks",
+    // 2026-12-13 (trace 20261213_2130): the LGCULL probe removed whole for 1.2 (Jay: the trim list, "the whole probe and its key")
+    "diag_left_gun_cull",
 };
 
 std::map<std::string, std::string> g_auto;

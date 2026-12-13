@@ -3,8 +3,12 @@
 
 #include <windows.h>
 
+#include <cctype>    // std::tolower (GunFamilyOfMesh, F5b stage 1)
 #include <cstdio>
 #include <cstring>
+
+#include "wieldmirror.h"   // F5b stage 1 (trace 20261211_1900): the left-wielded gun's live mirror (wm::Hold / wm::Axis), file scope
+#include "gunshot_fingers.h"  // a revolver wielded LEFT plays its per-shot hand (trace 20261213_1610), file scope - opens namespace dlvr itself
 
 #include <intrin.h>
 #include <tlhelp32.h>
@@ -41,11 +45,13 @@
 #include "physcrouch.h"   // physical crouch (plan 2026-10-27 Task 9): EyePointApply publishes the duck factor
 #include "bownock.h"      // BowNockTick / BowNockNoBow - the bow's manual nock (bow_manual_nock), called from BowDrawTick
 #include "lidhand.h"      // LidHandTick - hand-open lids (spec 2026-11-18-hand-open-lids-design), called from BowDrawTick
+#include "switchhand.h"   // SwitchHandPin - the palm pinned to a held lever / safe-zone handle (trace 20261209_1530)
 #include "grappleaim.h"   // BowReticle3d - gates PublishBowRay
 #include "grapplerope.h"  // GrappleRopeWalk - grapple_rope_swing's rope rides walklook's walk call (trace 20261202_1330)
 #include "wristquad.h"    // wristquad::OnThisLaunch - gates the wrist HUD's arm table (wristarm::Tick, stage A)
 #include "camhook.h"
 #include "controllers.h"
+#include "weaponoffset.h"   // WeaponOffsetOnHeld - the per-weapon grip offset's live model, from CheckHeldItems (trace 20261209_1048)
 #include "headfollow_logic.h"
 #include "headpose.h"
 #include "cinlook.h"         // CinLookArmed / CinLookReport - the cutscene look fix (INV-620 (a)); (c) refuses without it
@@ -58,9 +64,15 @@
 #include "rtti_vtable.h"     // RttiFindVtable - VehicleController's look vtable for the buggy's look spring (camyaw::lookspring)
 #include "rigwork_logic.h"
 #include "snap_logic.h"
+#include "poleview_logic.h"   // trace 20261210_2050: the right stick's view turn on the game's own pipe / pole
 #include "swing.h"
 #include "twohand.h"       // TwoHandAdjustCtl / TwoHandClassifyItem / TwoHandNoteHeld - the two-handed grip
+#include "weaponcatch.h"   // WieldLeftUpdate / WeaponHandLeft - the left-hand wield (step 2, trace 20261211_1530)
+#include "weaponfx.h"      // WeaponFxNote - the weapon-effect relink's latch (trace 20261211_1603)
 #include "twohand_logic.h" // twohand::StandardCWorld / SlerpM3 - the bow draw's hand rotation (bow_manual_draw)
+#include "twohand_mirror.h" // thm::FingerToRight - the right support hand's fingers (F5b stage 2, trace 20261212_1030)
+#include "handcarry.h"     // HandCarryTake / GiveBack / Reattach / Forget - the left-held gun's object onto l_handholder (trace 20261212_1540)
+#include "cullroot_logic.h" // cullroot::Decide - when it goes there and back (trace 20261212_1540)
 #include "elbowreal_logic.h" // elbowreal::SolveSwivel - the real-arm elbow (rig_elbow_pole_mode=2)
 #include "bodytrack.h"       // BodyTrackGetArm - the body-tracked elbow (rig_elbow_body_tracking)
 #include "bodytrack_logic.h" // bodytrack:: - its maths
@@ -2259,10 +2271,12 @@ void BowFingersApply(void* mats);   // bow_manual_draw: the right hand's fingers
 void MeleeFingersApply(void* mats); // rig_subtree_fingers: the right hand's fingers while a melee weapon is held (2026-10-28)
 void HandFreezeApply(void* mats);   // item_rel_hold=3: the right hand keeps its pre-move shape through vault / dodge / jump / stagger (2026-12-03)
 void ThrowableFingersApply(void* mats); // throwable_hand_enable: the right hand's fingers in Jay's posed throwable hold (2026-11-10)
+void ThrowableFingersApplyLeft(void* mats); // left-handed mode fix round 2: a throwable wielded LEFT - the posed hold mirrored (trace 20261213_1904)
 void ReloadFingersApply(void* mats);   // manual_reload: the LEFT hand's fingers holding a mag / racking (2026-11-01)
 void BuggyFingersApply(void* mats);    // buggy_hand_steer: the game's own wheel grip / key pinch fingers while pinned (2026-11-10)
 void FingerTrackApply(void* mats);     // finger_track: an EMPTY hand's fingers follow the controller's touches (2026-11-11)
 void LidFingersApply(void* mats);      // lid_by_hand: a hand carrying a lid item holds it in Jay's approved grip (trace 20261120_2057)
+void GunWieldFingersApply(void* mats); // weapon_throw_grip: the LEFT-wielded gun's fingers = its family's ready hold mirrored (trace 20261211_1900)
 void LadderFingersApply(void* mats);   // climbing_enable: a hand holding a ladder in the GAME's ladder grip fingers (trace 20261130_1300)
 void GunHandJointsPublish(void* mats); // hand_collision: the LEFT hand's joints for the solid hand (gunshape.cpp, 2026-11-02)
 void RightThumbCaptureProbe();
@@ -4569,6 +4583,43 @@ volatile LONG      g_tpRow = -1;
 // [LOADBEARING: finger_track] Jay's OPEN / CLOSED empty-hand shapes (tools/finger_track_poses.py, controls C1-C3 + a negative control):
 // FingerTrackApply's rows (2026-11-11).
 #include "finger_track_poses.inc"
+// F5b stage 1 (trace 20261211_1900; Jay "A"): the LEFT-WIELDED GUN - its placement (the live mirror of the right hold, wieldmirror.h,
+// constants checked offline against the 13 lid gun rows by tools/wield_mirror.py) and its LEFT fingers (gun_family_fingers.inc: each gun
+// family's READY clip right fingers mirrored, tools/gun_family_fingers.py - controls Beretta / m16 vs the lid rows 0.0000 deg).
+// (wieldmirror.h is included at file scope, at the top - it opens namespace dlvr itself)
+#include "gun_family_fingers.inc"
+// the family of the armed left gun (-1 = none / not a gun), written in ItemCtlPlace's once-per-armed-item lookup BEFORE WieldLeftUpdate
+// raises the flag; read by GunWieldFingersApply on the pass threads.
+volatile LONG g_gunWieldFam = -1;
+// the QPC time of the last shot fired while a gun is wielded LEFT (GunWieldNoteShot, trace 20261213_1610); 0 = none since this gun was armed
+// (the lookup clears it). Read by GunWieldFingersApply (pass threads) and ItemCtlPlace's shot line (game thread).
+volatile LONG64 g_gunShotQpc = 0;
+volatile LONG64 g_gunShotPasses = 0;   // finger passes that wrote the Shot clip onto the left hand (INV-10)
+// kGunMeshFam's family for a drawn mesh name ("wn_pistol_a.msh", a folder, "_hq", a wear stage "_dm_a"): exact (lower case, folder and
+// ".msh" stripped) first, then without "_hq", then without "_dm_x" (LidHandWieldMap's order). -1 = not a player firearm mesh. An event.
+int GunFamilyOfMesh(const char* mesh)
+{
+    if (!mesh || !*mesh) { return -1; }
+    const char* slash = mesh;
+    for (const char* p = mesh; *p; ++p) { if (*p == '/' || *p == '\\') { slash = p + 1; } }
+    char base[128];
+    strncpy_s(base, sizeof(base), slash, _TRUNCATE);
+    for (char* p = base; *p; ++p) { *p = static_cast<char>(std::tolower(static_cast<unsigned char>(*p))); }
+    char* dot = std::strrchr(base, '.');
+    if (dot) { *dot = 0; }
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int i = 0; i < kGunMeshFamCount; ++i) {
+            if (std::strcmp(kGunMeshFam[i].mesh, base) == 0) { return kGunMeshFam[i].fam; }
+        }
+        const size_t n = std::strlen(base);
+        if (pass == 0) {
+            if (n > 3 && std::strcmp(base + n - 3, "_hq") == 0) { base[n - 3] = 0; }
+        } else if (pass == 1) {
+            if (n > 5 && std::strncmp(base + n - 5, "_dm_", 4) == 0) { base[n - 5] = 0; } else { break; }
+        }
+    }
+    return -1;
+}
 // Row of throwable_poses.inc for a mesh name as the item reports it ("smoke_granade_static.msh"): lower case, folder and ".msh"
 // stripped; exact name first, then the name + "_hq" (a script mesh "wn_x" can run as "wn_x_hq", the grenade launcher does).
 // -1 = no row (the game's own hold), -2 = the name is unreadable.
@@ -4942,6 +4993,9 @@ void CheckHeldItems(uintptr_t entity)
         }
     }
     InterlockedExchange(&g_rightItemKind, g_rightKindCached);   // melee_r2_suppress: known again
+    // The per-weapon grip offset (trace 20261209_1048_weapon_grip_offset): the live held model -> its record. Every call (it re-reads
+    // the live hand's mesh name, so a reused address / a late read is seen); the publish only on a change. COST: weaponoffset.h.
+    WeaponOffsetOnHeld(g_lastItem[0], g_lastItem[1], g_heldFists[0] != 0, g_heldFists[1] != 0);
 }
 
 // BOTH HANDS, and the CLASS rather than just HELD/EMPTY.
@@ -8414,6 +8468,13 @@ void ApplyDrivenBones(void* mats)
     // fingers) in Jay's approved grip for that mesh, over every writer above on THAT hand (its weapon is hidden while carrying). Not
     // carrying: one bool test + two volatile loads.
     LidFingersApply(mats);
+    // F5b stage 1 (trace 20261211_1900; Jay "A"): while hand 0's GUN is wielded in the LEFT hand, the LEFT hand's 17 pins in the gun family's
+    // READY hold mirrored (gun_family_fingers.inc) - over finger tracking's left write above; BEFORE the ladder grip (a rung hand wins).
+    // No left gun: one bool test + two loads.
+    GunWieldFingersApply(mats);
+    // left-handed mode fix round 2 (trace 20261213_1904): while a THROWABLE is wielded LEFT, the LEFT hand's pins in Jay's posed throwable
+    // hold mirrored - over finger tracking's left write above, BEFORE the ladder grip. No left throwable: three bool tests + two loads.
+    ThrowableFingersApplyLeft(mats);
     // [LOADBEARING: climb ladder grip] (climbing_enable) VERY LAST (trace 20261130_1300): a hand holding a LADDER in the game grip
     // (climbing.cpp ClimbLadderHand) - its 17 pins (hand1 + 16 fingers) in the GAME's ladder grip (ladder_poses.inc), over every writer
     // above on THAT hand (finger tracking included). No ladder hand: one bool test + one volatile load per side.
@@ -9030,6 +9091,23 @@ void CorrectHandLocal(float* m9, float rollDeg, float pitchDeg, float yawDeg)
         Mat3Mul(m9, r, out);
         for (int i = 0; i < 9; ++i) { m9[i] = out[i]; }
     }
+}
+
+// The hand-angle dials as the arm solve reads them: the global dial + the held weapon MODEL's own angle for that hand (Jay 2026-12-09:
+// "It's more the rotation that's the issue" -> "Keep position and add rotation"; trace docs/traces/20261209_1125_weapon_grip_rotation.md).
+// No record -> + 0.0f, bit-identical to the dial alone. NOT used by HandPostForSide (the calibration keeps the global dials) nor the
+// [GRIPCAL] readout (prints the settings). COST: one seqlock read of one float each.
+static float GripPitchDial(bool left)
+{
+    return (left ? RigLeftGripPitchDeg : RigGripPitchDeg) + WeaponOffsetAngleDeg(left ? 1 : 0, 0);
+}
+static float GripYawDial(bool left)
+{
+    return (left ? RigLeftGripYawDeg : RigGripYawDeg) + WeaponOffsetAngleDeg(left ? 1 : 0, 1);
+}
+static float GripRollDial(bool left)
+{
+    return (left ? RigLeftGripRollDeg : RigGripRollDeg) + WeaponOffsetAngleDeg(left ? 1 : 0, 2);
 }
 
 void BuildBoneLocal(const float* dirInParent, const float* currentLocal, float* out9)
@@ -10155,7 +10233,7 @@ bool SolveArmIk(const ArmSide& side)
             }
         }
     }
-    const float  gripRoll  = side.isLeft ? RigLeftGripRollDeg : RigGripRollDeg;
+    const float  gripRoll  = GripRollDial(side.isLeft);   // + the held weapon's twist (trace 20261209_1125_weapon_grip_rotation)
     const bool   swapAxes  = side.isLeft ? RigLeftWristSwapAxes : RigWristSwapAxes;
     const bool   mirrorDev = side.isLeft ? RigLeftMirrorDeviation : false;
     const int    dBase     = side.drivenBase;
@@ -11318,16 +11396,19 @@ bool SolveArmIk(const ArmSide& side)
     // manual_reload: while the rack lock holds the left hand (ReloadLockOn - its blend > 0) the two-hand pin is SKIPPED for this solve -
     // the two never both move the left hand, and the reload wins (plan 2026-11-01-reload-hand-poses Global Constraints). COST: with
     // manual_reload off one bool test; on and nothing locked one volatile load; locked one seqlock read.
-    if (side.isLeft && RigTwoHandGrip && *haveGrip && g_haveHandHolder[1] && !ReloadLockOn()) {
+    // F5b stage 2 (trace 20261212_1030): the SUPPORT arm is pinned - the left, or the RIGHT while a gun is wielded LEFT; its lead snapshot
+    // is then the LEFT hand's (solved FIRST that update, so the pin is on this update's gun). hh12 stays the LEFT handholder (twohand.h).
+    const int thArm = side.isLeft ? 1 : 0;
+    if (thArm == TwoHandSupportArm() && RigTwoHandGrip && *haveGrip && g_haveHandHolder[1] && !ReloadLockOn()) {
         MeleeGripSnapshot prs{};
-        if (MeleeGripRead(kGripSideR, &prs) && prs.haveDrawn && prs.haveAchieved) {
+        if (MeleeGripRead(side.isLeft ? kGripSideR : kGripSideL, &prs) && prs.haveDrawn && prs.haveAchieved) {
             // post = what this solve post-multiplies onto the commanded hand before drawing it - built EXACTLY as the draw
             // does at "if (RigGripComposeRest && g_haveHandRest" / CorrectHandLocal below (final review 2026-10-09).
             float post[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-            if (RigGripComposeRest && g_haveHandRest[1]) {
-                for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[1][i]; }
+            if (RigGripComposeRest && g_haveHandRest[thArm]) {
+                for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[thArm][i]; }
             }
-            CorrectHandLocal(post, gripRoll, RigLeftGripPitchDeg, RigLeftGripYawDeg);
+            CorrectHandLocal(post, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
             pinned = TwoHandLeftPin(prs.drawn, prs.achieved, g_handHolderLocal[1], gripRead, post, cWorld, pinWrist,
                                     &pinT);
         }
@@ -11347,7 +11428,7 @@ bool SolveArmIk(const ArmSide& side)
         if (RigGripComposeRest && g_haveHandRest[0]) {
             for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[0][i]; }
         }
-        CorrectHandLocal(post, gripRoll, RigGripPitchDeg, RigGripYawDeg);
+        CorrectHandLocal(post, gripRoll, GripPitchDial(false), GripYawDial(false));
         BowDrawPinRot(gripRead, post, cWorld);
     }
     // [LOADBEARING: manual_reload] the rack lock's ROTATION (plan 2026-11-01-reload-hand-poses Task 3 step 2; Jay: "Lock" - position
@@ -11355,12 +11436,14 @@ bool SolveArmIk(const ArmSide& side)
     // the one whose DRAWN hand is the rack row's hand on bone_chamber (reload.cpp ReloadPinRot, INV-506). HERE, before handBasisW /
     // wristBack are built from cWorld, as the bow's above; post is built exactly as the left pin's. COST: off one bool test; on and
     // not racking one volatile load; locked one seqlock read + a 9-float copy + CorrectHandLocal + one slerp.
-    if (side.isLeft && ManualReload && *haveGrip && ReloadLockOn()) {
+    // F5b stage 3 (trace 20261212_1500): the arm that reloads - the RIGHT one while it reloads a gun wielded LEFT (ReloadHandRight).
+    if ((side.isLeft != ReloadHandRight()) && ManualReload && *haveGrip && ReloadLockOn()) {
+        const int rlArm = side.isLeft ? 1 : 0;
         float post[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-        if (RigGripComposeRest && g_haveHandRest[1]) {
-            for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[1][i]; }
+        if (RigGripComposeRest && g_haveHandRest[rlArm]) {
+            for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[rlArm][i]; }
         }
-        CorrectHandLocal(post, gripRoll, RigLeftGripPitchDeg, RigLeftGripYawDeg);
+        CorrectHandLocal(post, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
         ReloadPinRot(gripRead, post, cWorld);
     }
     // [LOADBEARING: buggy hand pin] (buggy_hand_steer) plan 2026-11-10-buggy-wheel-and-key Task 3 step 3: while a hand grips the
@@ -11372,7 +11455,7 @@ bool SolveArmIk(const ArmSide& side)
     float bgPos[3] = {};
     bool bgPinned = false;
     int bgMode = kPinKey;    // BuggyPinMode: kPinKey = position only (grip point); kPinGrip = grip pose; kPinHand = the wheel HOLD
-    if (BuggyHandSteer && *haveGrip && !(side.isLeft && ReloadLockOn())) {
+    if (BuggyHandSteer && *haveGrip && !((side.isLeft != ReloadHandRight()) && ReloadLockOn())) {
         float bgRot[9];
         bgPinned = BuggyHandPin(side.isLeft ? 1 : 0, bgPos, bgRot, &bgMode);
         if (bgPinned && (bgMode == kPinGrip || bgMode == kPinRim)) {
@@ -11389,8 +11472,7 @@ bool SolveArmIk(const ArmSide& side)
             if (RigGripComposeRest && g_haveHandRest[ps]) {
                 for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[ps][i]; }
             }
-            CorrectHandLocal(post, gripRoll, side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                             side.isLeft ? RigLeftGripYawDeg : RigGripYawDeg);
+            CorrectHandLocal(post, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
             static const float kI[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
             float cStd[9];
             bool ok = twohand::StandardCWorld(bgRot, twohand::Mat3ToQ(kI), gripRead, post, cStd);
@@ -11442,8 +11524,7 @@ bool SolveArmIk(const ArmSide& side)
         if (RigGripComposeRest && g_haveHandRest[wbSide]) {
             for (int i = 0; i < 9; ++i) { wbPost[i] = g_handRestLocal[wbSide][i]; }
         }
-        CorrectHandLocal(wbPost, gripRoll, side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                         side.isLeft ? RigLeftGripYawDeg : RigGripYawDeg);
+        CorrectHandLocal(wbPost, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
         float hd[9];
         Mat3Mul(hw, wbPost, hd);
         if (RigWristBackFromAsset && g_haveHandHolder[wbSide]) {
@@ -11656,8 +11737,7 @@ bool SolveArmIk(const ArmSide& side)
             if (RigGripComposeRest && g_haveHandRest[hrs]) {
                 for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[hrs][i]; }
             }
-            CorrectHandLocal(post, gripRoll, side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                             side.isLeft ? RigLeftGripYawDeg : RigGripYawDeg);
+            CorrectHandLocal(post, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
             Mat3Mul(handBasisW, post, cpHandRot);
             cpHandRotP = cpHandRot;
         }
@@ -11796,6 +11876,8 @@ bool SolveArmIk(const ArmSide& side)
     // ANY NEW CONSUMER OF MeleeGripRead MUST BE ADDED TO THIS CONDITION.
     // 2026-09-29: + MeleeSwingMode - swing.cpp's SwingGripRead is the fourth consumer (SPEC-VR-SWING-ATTACK §5).
     // 2026-11-10: + BuggyHandSteer - buggywheel.cpp's RigGripWorldRead is the fifth consumer (the buggy's grab tests).
+    // 2026-12-11 (step 2, trace 20261211_1530): ItemCtlPlace and SwingGripRead read the LEFT side while left-wielded - the same two
+    // consumers (ItemPlaceFromController, MeleeSwingMode), and both sides are published - no new term.
     if (MeleePoseDrive != 0 || ItemPlaceFromController || MeleeSwingMode != 0 || BuggyHandSteer) {
         const float gripWorld[3] = { T[0] + wristBack[0],
                                      T[1] + wristBack[1],
@@ -11809,7 +11891,7 @@ bool SolveArmIk(const ArmSide& side)
     // controller's grip whatever the rotation), and ReloadTick reads the rack pull from it - the drawn hand rides the part. COST:
     // off one bool test; on and not racking one volatile load; locked one seqlock read + one LockedHand.
     float rlPinT = 0.0f;
-    if (side.isLeft && ManualReload) {
+    if ((side.isLeft != ReloadHandRight()) && ManualReload) {   // F5b stage 3: the arm that reloads
         float rlHand[3] = {};
         if (ReloadPinPos(rlHand, &rlPinT)) {
             for (int k = 0; k < 3; ++k) { T[k] += rlPinT * (rlHand[k] - T[k]); }
@@ -11844,8 +11926,7 @@ bool SolveArmIk(const ArmSide& side)
         if (RigGripComposeRest && g_haveHandRest[ps]) {
             for (int i = 0; i < 9; ++i) { post[i] = g_handRestLocal[ps][i]; }
         }
-        CorrectHandLocal(post, gripRoll, side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                         side.isLeft ? RigLeftGripYawDeg : RigGripYawDeg);
+        CorrectHandLocal(post, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
         float cg[9], dRaw[9], D[9];
         twohand::M3Mul(cWorld, gripRead, cg);
         twohand::M3Mul(cg, post, dRaw);
@@ -11860,19 +11941,50 @@ bool SolveArmIk(const ArmSide& side)
     // Keep the wrist's tracked orientation. The same authored handholder step-back as the buggy pin
     // puts the actual drawn grip point on the fixed world anchor, instead of offsetting the hand by its length.
     float climbPin[3] = {};
-    const bool caPin = ClimbHandPin(side.isLeft ? 1 : 0, climbPin);
+    const bool climbHold = ClimbHandPin(side.isLeft ? 1 : 0, climbPin);
+    // [LOADBEARING: switch hand pin] (lid_by_hand) trace 20261209_1530 (Jay after RUN SW1: "the hand wasn't latched to the handle" ->
+    // "A"): a hand holding a lever / safe-zone handle (switchhand.cpp SwitchHandPin - the handle's grip point, published by the game
+    // tick, fresh <= 100 ms) takes the climb pin's OWN placement below - the drawn palm (the handholder point) on the handle, the wrist
+    // keeping its tracked rotation, the 120 ms slide at grab / release. A climb hold wins (never both). The grip publish ABOVE stays the
+    // controller's, so the handle keeps following the controller (no loop through the drawn hand). The ladder grip stays climbing-only.
+    // COST: one bool test + one shared SRW lock per solve per arm without a climb hold.
+    // trace 20261209_1605 (Jay's two placements): the pin is the knob line at that hand's spot, and the hand point put on it is the FIST
+    // (the handholder + swOff, in the drawn hand's own frame) - not the palm grip centre. swOff stays 0 for a climb hold.
+    float swOff[3] = { 0.0f, 0.0f, 0.0f };
+    const bool swPin = !climbHold && SwitchHandPin(side.isLeft ? 1 : 0, climbPin, swOff);
+    const bool caPin = climbHold || swPin;
+    if (swPin) {
+        static volatile LONG s_swPinSaid[2] = {};
+        if (InterlockedCompareExchange(&s_swPinSaid[side.isLeft ? 1 : 0], 1, 0) == 0) {
+            // [PROBE: SWITCHHAND] gate=lid_by_hand  site=HEADSET  log-only=yes
+            LOG("boneblend: [SWITCHHAND] %s HAND pinned to the switch handle (first pinned solve, logged once) at (%.3f %.3f %.3f) - the "
+                "drawn fist on the handle, the wrist's rotation tracked", side.isLeft ? "LEFT" : "RIGHT", climbPin[0], climbPin[1], climbPin[2]);
+        }
+    }
     // [LOADBEARING: climb ladder grip] (climbing_enable) trace 20261130_1300 (Jay: "Latched to centre palm ... Turn from the games clip
     // relative to the ladder"): a LADDER hold carries the GAME's ladder grip (climbing.cpp ClimbLadderHand: the hand bone origin + rotation,
     // the clip's grip rolled onto the rung) - T = that hand bone origin, the wheel HOLD's kPinHand rule above; the rotation is applied after
     // the T blend below. Not a ladder grip: the palm pin, unchanged. COST: one volatile load per solve without a ladder hand.
     float lhPos[3] = {}, lhRot[9] = {};
-    const bool lhPin = caPin && ClimbLadderHand(side.isLeft ? 1 : 0, lhPos, lhRot);
+    const bool lhPin = climbHold && ClimbLadderHand(side.isLeft ? 1 : 0, lhPos, lhRot);   // climbing only (trace 20261209_1530)
     // [LOADBEARING: climb zipline grip] (climbing_enable) trace 20261201_2140 (Jay: "Hands locked to the zipline whilst being used, I'll
     // pose the hands" -> "Go with 1"): a hand holding a zipline's cable during a ride carries Jay's grip at its own grab spot (climbing.cpp
     // ClimbZipHand: the hand bone origin + rotation) - the ladder grip's rule exactly (T here, the rotation after the T blend). A ride is
     // never a climb hold (caPin false). COST: one volatile load per solve without a zip hand.
     const bool zhPin = !caPin && ClimbZipHand(side.isLeft ? 1 : 0, lhPos, lhRot);
-    const bool handPin = lhPin || zhPin;
+    // [LOADBEARING: switch hand pin] trace 20261209_1625 (Jay after SW3: "I can still rotate my hand around whilst grabbing it" -> "yes"):
+    // a hand holding the LEVER carries Jay's posed hand (switchhand.cpp SwitchHandPose: the hand bone origin + rotation, turning with the
+    // handle) - the zipline grip's rule exactly (T here, the rotation after the T blend). COST: one bool + a shared lock per solve.
+    const bool swHP = !climbHold && !zhPin && SwitchHandPose(side.isLeft ? 1 : 0, lhPos, lhRot);
+    const bool handPin = lhPin || zhPin || swHP;
+    if (swHP) {
+        static volatile LONG s_swHoldSaid[2] = {};
+        if (InterlockedCompareExchange(&s_swHoldSaid[side.isLeft ? 1 : 0], 1, 0) == 0) {
+            // [PROBE: SWITCHHAND] gate=lid_by_hand  site=HEADSET  log-only=yes
+            LOG("boneblend: [SWITCHHAND] %s HAND held in Jay's lever pose (first solve, logged once) at (%.3f %.3f %.3f) - the whole hand "
+                "turns with the handle", side.isLeft ? "LEFT" : "RIGHT", lhPos[0], lhPos[1], lhPos[2]);
+        }
+    }
     if (zhPin) {
         static volatile LONG s_zipSaid[2] = {};
         if (InterlockedCompareExchange(&s_zipSaid[side.isLeft ? 1 : 0], 1, 0) == 0) {
@@ -11889,12 +12001,12 @@ bool SolveArmIk(const ArmSide& side)
         if (RigWristBackFromAsset && g_haveHandHolder[ps]) {
             q[0] = g_handHolderLocal[ps][3]; q[1] = g_handHolderLocal[ps][7]; q[2] = g_handHolderLocal[ps][11];
         }
+        if (swPin) { for (int k = 0; k < 3; ++k) { q[k] += swOff[k]; } }   // the switch hold: the FIST on the knob line (trace 20261209_1605)
         float post[9] = { 1,0,0,0,1,0,0,0,1 };
         if (RigGripComposeRest && g_haveHandRest[ps]) {
             for (int k = 0; k < 9; ++k) { post[k] = g_handRestLocal[ps][k]; }
         }
-        CorrectHandLocal(post, gripRoll, side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                         side.isLeft ? RigLeftGripYawDeg : RigGripYawDeg);
+        CorrectHandLocal(post, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
         float cg[9], raw[9], drawn[9];
         twohand::M3Mul(cWorld, gripRead, cg);
         twohand::M3Mul(cg, post, raw);
@@ -11913,7 +12025,7 @@ bool SolveArmIk(const ArmSide& side)
         static float s_cpLastT[2][3] = {}, s_cpOff[2][3] = {};
         static LONGLONG s_cpT0[2] = {}, s_cpFq = 0;
         constexpr double kPinBlendS = 0.12;   // starting value
-        const bool pinNow = caPin || zhPin;   // trace 20261201_2140: a zip grab / release slides too
+        const bool pinNow = caPin || zhPin || swHP;   // trace 20261201_2140: a zip grab / release slides too (+ the lever hold, 1625)
         if (s_cpHaveT[aidx] && pinNow != s_cpWas[aidx] && Finite3(T)) {
             for (int k = 0; k < 3; ++k) { s_cpOff[aidx][k] = s_cpLastT[aidx][k] - T[k]; }
             LARGE_INTEGER qn; QueryPerformanceCounter(&qn); s_cpT0[aidx] = qn.QuadPart;
@@ -11955,8 +12067,7 @@ bool SolveArmIk(const ArmSide& side)
             if (RigGripComposeRest && g_haveHandRest[ps]) {
                 for (int k = 0; k < 9; ++k) { post[k] = g_handRestLocal[ps][k]; }
             }
-            CorrectHandLocal(post, gripRoll, side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                             side.isLeft ? RigLeftGripYawDeg : RigGripYawDeg);
+            CorrectHandLocal(post, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
             static const float kI[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
             float cStd[9];
             bool ok = twohand::StandardCWorld(lhRot, twohand::Mat3ToQ(kI), gripRead, post, cStd);
@@ -11994,8 +12105,7 @@ bool SolveArmIk(const ArmSide& side)
             if (RigGripComposeRest && g_haveHandRest[wbSide]) {
                 for (int k = 0; k < 9; ++k) { wbPost[k] = g_handRestLocal[wbSide][k]; }
             }
-            CorrectHandLocal(wbPost, gripRoll, side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                             side.isLeft ? RigLeftGripYawDeg : RigGripYawDeg);
+            CorrectHandLocal(wbPost, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));
             float hd[9];
             Mat3Mul(hw, wbPost, hd);
             if (RigWristBackFromAsset && g_haveHandHolder[wbSide]) {
@@ -14057,7 +14167,8 @@ bool SolveArmIk(const ArmSide& side)
             if (RigElbowPoleMode == 2) {
                 float erFv[3] = { 0.0f, 0.0f, 0.0f };
                 const bool erHaveV = haveRealHand && ArmFitForearmInHand(aidx, erFv);
-                const bool erFadePin = side.isLeft && (pinned || rlPinT > 0.0f);   // + the reload's rack lock (hand on the gun)
+                // pinned = the two-hand support arm (the right one only for a gun wielded LEFT, trace 20261212_1030)
+                const bool erFadePin = pinned || (side.isLeft && rlPinT > 0.0f);   // + the reload's rack lock (hand on the gun)
                 const bool erFadeBow = side.isLeft && ScLeftIsBow();
                 s_erW[aidx] = elbowreal::FadeStep(s_erW[aidx], erHaveV && !erFadePin && !erFadeBow, static_cast<float>(dt), 0.3f);
                 if (!(dt <= 0.25)) { s_erHave[aidx] = false; s_erApHave[aidx] = false; }
@@ -15856,9 +15967,7 @@ bool SolveArmIk(const ArmSide& side)
                 Mat3Mul(hLocal, g_handRestLocal[side.isLeft ? 1 : 0], corrected);
                 for (int i = 0; i < 9; ++i) { hLocal[i] = corrected[i]; }
             }
-            CorrectHandLocal(hLocal, gripRoll,
-                             side.isLeft ? RigLeftGripPitchDeg : RigGripPitchDeg,
-                             side.isLeft ? RigLeftGripYawDeg   : RigGripYawDeg);
+            CorrectHandLocal(hLocal, gripRoll, GripPitchDial(side.isLeft), GripYawDial(side.isLeft));   // + the held weapon's angles (trace 20261209_1125)
 
             // Throttled, because this runs inside the per-tick solve - see the
             // logging rule in CLAUDE.md. Enough to tell a saturated limit from a
@@ -17367,6 +17476,38 @@ void Tick(uintptr_t model)
 //
 // Once per frame, so this is a cold hook compared to the blend's 19,000 calls a
 // second, and the body is the same O(1) copy as every other write site.
+
+// ---- the left wield's hand-correction skip (trace docs/traces/20261213_1300_left_hand_corr_skip_melee_carry.md) ----
+// g_lhcVis: the player vis while a GUN is wielded left (LeftGunCullTick, game thread), else 0. LhcHook (gamedll C81190's detour, same
+// thread) skips CorrectHandPosition for (that vis, hand 1) - RUN LR9: that call pulls l_handholder onto r_handholder in a left gun wield.
+volatile LONG64 g_lhcVis = 0;
+volatile LONG64 g_lhcSkips = 0, g_lhcPasses = 0;
+volatile LONG   g_lhcArmed = 0;   // 1 = the detour is committed (LeftHandCorrInstall)
+
+// ---- the placed-Holder stash (same trace): the Holder 3x4 ItemCtlPlace wrote last for slot 0, read by swing.cpp's BlFrame ----
+// Seqlock, one writer (game thread). seq odd = a write in progress.
+volatile LONG     g_phSeq = 0;
+uintptr_t         g_phItem = 0;
+float             g_phW[12] = {};
+long long         g_phQpc = 0;
+
+void PlacedHolderStash(uintptr_t item, const float w[12])
+{
+    InterlockedIncrement(&g_phSeq);   // odd
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    g_phItem = item;
+    for (int i = 0; i < 12; ++i) { g_phW[i] = w[i]; }
+    g_phQpc = q.QuadPart;
+    InterlockedIncrement(&g_phSeq);   // even
+}
+// (the reader, ItemPlacedHolderRead, is at dlvr scope beside BonesAnimPlayerVis - this block sits inside the file's anonymous namespace)
+
+// ---- the left carry, published for weaponfx's latch (trace docs/traces/20261213_1400_weaponfx_carried_latch.md) ----
+// LeftGunCullTick writes these at every exit (game thread, HookTail); LeftCarryRide reads them in the next update's HookCorrectItem (same thread).
+uintptr_t g_lcItem = 0, g_lcBody = 0;
+int       g_lcElem = -1;
+
 namespace playertail {
 
 constexpr uintptr_t kTailRva = 0xBFC170;
@@ -19427,6 +19568,105 @@ void RelHoldReport()
 
 }  // namespace itemrel
 
+// [LOADBEARING: left gun cull root] (weapon_throw_grip) a gun wielded LEFT keeps its OBJECT on l_handholder (trace
+//      docs/traces/20261212_1540_f5b3_left_gun_cull_root.md). The engine culls a model by its object's world x the mesh's stored box
+//      (ENGINE_ARCHITECTURE 2026-12-12 note: +135F00 / +158770 / +151F50); a held item's object rides r_handholder (INV-200), and the left
+//      wield moves only the drawn elements - so without this the gun blinks out whenever the RIGHT hand leaves the view (RUN LR1: mid-reload,
+//      the right-hip pouch). The engine's own AttachChildToMeshElement through handcarry.h, keeping the object's local; back to r_handholder
+//      when the wield ends with the same item held; a changed item / body is forgotten with no call. cullroot_logic.h decides.
+// COST: no gun left and nothing carried = one load; held left = one export call per update (the parent read-back); a take / give-back /
+//      re-take = 3-4 export calls, events only. Game thread (HookTail, after ItemCtlPlace).
+// 2026-12-13 (trace 20261213_1300, Jay: "That's fixed it for firearms but not for melee"): the carry covers ANY weapon wielded left
+//      (WeaponHandLeft - melee too: RUN LR9's crowbar culled 118-514 per 5 s with its object on r_handholder); and while a GUN is
+//      wielded left this publishes the player vis for LhcHook, which skips the game's LEFT-hand correction (gamedll C81190 hand 1) - the
+//      writer that pulled l_handholder onto r_handholder (RUN LR8 0.000 m; RUN LR9 with it skipped 0.15-1.37 m).
+static void LeftGunCullTick(void* ent)
+{
+    static HandCarry s_cr;
+    static uintptr_t s_body = 0, s_refusedItem = 0;
+    static bool      s_namesTried = false, s_namesOk = false;
+    static int       s_r = -1, s_l = -1;
+    {
+        // the hand-correction skip's target: a gun wielded left, the player vis known. One store per update (its per-wield end line cut
+        // for 1.2, trace 20261213_2130).
+        const LONG64 want = (WeaponHandLeftGun() && ent) ? reinterpret_cast<LONG64>(ent) : 0;
+        if (g_lhcVis != want) { InterlockedExchange64(&g_lhcVis, want); }
+    }
+    const bool left = WeaponHandLeft();
+    if (!left && !s_cr.active) { g_lcItem = 0; g_lcBody = 0; g_lcElem = -1; return; }   // nothing carried (trace 20261213_1400)
+    const uintptr_t body = reinterpret_cast<uintptr_t>(BoneProbeCapturedModel());
+    const uintptr_t item = ent ? SafeReadPtr(reinterpret_cast<uintptr_t>(ent) + 0x1020) : 0;   // the RIGHT slot: the wielded gun's
+    if (body != s_body) {
+        s_body = body;
+        s_namesTried = false;
+        s_namesOk = false;
+    }
+    if (body && !s_namesTried && ElemMapIsFor(body)) {
+        s_namesTried = true;
+        bool okR = false, okL = false;
+        const int r = SafeElemId(reinterpret_cast<void*>(body), "r_handholder", &okR);
+        const int l = SafeElemId(reinterpret_cast<void*>(body), "l_handholder", &okL);
+        s_r = E6(itemrel::kRelHhElemP6[0]);
+        s_l = E6(itemrel::kRelHhElemP6[1]);
+        s_namesOk = okR && okL && r == s_r && l == s_l;
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("boneblend: [GRIPTHROW] LEFT GUN CULL HANDHOLDERS for body %p: r_handholder by name %d / E6 %d, l_handholder by name %d / E6 %d -> %s",
+            reinterpret_cast<void*>(body), okR ? r : -1, s_r, okL ? l : -1, s_l,
+            s_namesOk ? "a gun held left rides l_handholder" : "*** MISMATCH - a gun held left keeps its object on the right hand (it may blink) ***");
+    }
+    cullroot::In in{};
+    in.want = left && item != 0 && body != 0;
+    in.active = s_cr.active;
+    in.sameItem = s_cr.active && item == reinterpret_cast<uintptr_t>(s_cr.obj);
+    in.sameBody = s_cr.active && body == reinterpret_cast<uintptr_t>(s_cr.onModel);
+    in.stillOn = !(in.want && in.active && in.sameItem && in.sameBody) || HandCarryStillOn(s_cr);
+    in.namesOk = s_namesOk;
+    in.refused = item != 0 && item == s_refusedItem;
+    static const float kI[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    switch (cullroot::Decide(in)) {
+    case cullroot::Act::Take: {
+        const bool took = HandCarryTake(s_cr, reinterpret_cast<void*>(item), reinterpret_cast<void*>(body), s_r, reinterpret_cast<void*>(body),
+                                        s_l, kI, 0.0f);
+        if (!took) {
+            s_refusedItem = item;
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("boneblend: [GRIPTHROW] LEFT GUN CULL *** REFUSED *** - item %p: its object stays on r_handholder: the hand-carry TAKE "
+                "line above (if any) says why - it may blink", reinterpret_cast<void*>(item));
+        }   // (the ON l_handholder line cut for 1.2, trace 20261213_2130)
+        break;
+    }
+    case cullroot::Act::Retake: {
+        const bool again = HandCarryReattach(s_cr, kI);
+        if (!again) {   // (the ON AGAIN line cut for 1.2, trace 20261213_2130)
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("boneblend: [GRIPTHROW] LEFT GUN CULL *** RE-ATTACH FAILED *** - item %p (the game had moved its object off l_handholder)",
+                s_cr.obj);
+        }
+        break;
+    }
+    case cullroot::Act::GiveBack: {
+        void* const was = s_cr.obj;
+        const bool home = HandCarryGiveBack(s_cr, "the left wield ended - the same gun is still held");
+        if (!home) {   // (the BACK line cut for 1.2, trace 20261213_2130)
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("boneblend: [GRIPTHROW] LEFT GUN CULL BACK - item %p: its object *** NOT confirmed home ***", was);
+        }
+        break;
+    }
+    case cullroot::Act::Forget:
+        HandCarryForget(s_cr, "the left-held gun or the body changed - its object is not called on");
+        s_refusedItem = 0;
+        break;
+    default:
+        break;
+    }
+    if (!left) { s_refusedItem = 0; }
+    // what is carried NOW, for weaponfx's latch in the next update (trace 20261213_1400). COST: three stores.
+    g_lcItem = s_cr.active ? reinterpret_cast<uintptr_t>(s_cr.obj) : 0;
+    g_lcBody = s_cr.active ? reinterpret_cast<uintptr_t>(s_cr.onModel) : 0;
+    g_lcElem = s_cr.active ? s_cr.onElem : -1;
+}
+
 void ItemCtlPlace(void* ent)
 {
     if (!ItemPlaceFromController || !ent) { return; }
@@ -19480,6 +19720,13 @@ void ItemCtlPlace(void* ent)
             if (hand == 0) { TwoHandNoteHeld(0); }
             // [LOADBEARING: rig_throwable_body_hold] INV-655: the right slot is empty - the pump eye hold lets go. One store.
             if (hand == 0) { g_epaRightNow = 0; }
+            // left-handed mode (trace 20261213_1840): an empty hand 0 arms nothing (a Right switch still ends the mode's wield) and holds no
+            // right-only weapon; an empty hand 1 holds no bow. COST: two compares (+ one load).
+            if (hand == 0) { DominantHandStep(0, false, -1); }
+            // step 2 W1 (trace 20261211_1530): an empty hand 0 is not the left-wielded weapon this update (the wield itself is kept).
+            if (hand == 0) { WieldLeftUpdate(0, false, -1, -1, false); }
+            if (hand == 0) { DominantHandAfter(0, false, false, -1); }
+            if (hand == 1) { DominantNoteType1(-1); }
             continue;
         }
         // [LOADBEARING: rig_throwable_body_hold] INV-655: the right slot's item NOW, every update, before any skip below. One store.
@@ -19507,6 +19754,108 @@ void ItemCtlPlace(void* ent)
         // [LOADBEARING: item_place_from_controller] INV-751 (trace 20261119_1840): the held MESH key, read once per hand per update - the
         // grip-element re-resolve below and the loose-part writer's refusal (GetOrphans) both use THIS update's value. COST: one name read.
         const unsigned long long meshNow = itemrel::HeldMeshKeyNow(item);
+        // STEP 2 W1 / W2 (trace 20261211_1530; Jay: "A left catch wields it straight away"): is hand 0's item the LEFT-wielded weapon?
+        // Its grip map (the row's own mirror, LidHandWieldMap) is looked up once per armed item - an event. Published here, before any
+        // skip below, so every reader (fingers, swing, throw) sees the item hand 0 holds THIS update. COST: no wield = one interlocked
+        // read + one compare; wielded = + two loads.
+        static unsigned long long s_wMapInv = 0;
+        static float s_wMap[12] = {};
+        static int   s_wRow = -1;
+        // left-handed mode fix round 2 (trace 20261213_1904): an armed THROWABLE - is its placement known (-1 not yet, 0 the placement
+        // cannot carry it - it stays right, 1 placed LEFT), and the mirror axis latched at its first left placement (-1 = not yet)
+        static unsigned long long s_wThrInv = 0;
+        static int   s_wThrOk = -1;
+        static int   s_wThrAxis = -1;
+        bool wieldL = false;
+        // LEFT-HANDED MODE (trace 20261213_1840; Jay: "Dominant Hand"): the held item's ItemType (HeldInvType, the game's own call) once
+        // per InventoryItem per hand, only while dominant_hand = Left. Hand 0's goes to DominantHandStep (BEFORE the armed read below, so an
+        // item it arms is placed THIS update) and DominantHandAfter; hand 1's to DominantNoteType1 (the bow is held there, INV-720).
+        // COST: Right = one compare; Left = + one compare per update, one vcall per new item.
+        static unsigned long long s_dhInv[2] = { 0, 0 };
+        static int s_dhType[2] = { -1, -1 };
+        int dhType = -1;
+        if (DominantHand == 0 && inv) {
+            if (s_dhInv[hand] != inv) { s_dhInv[hand] = inv; s_dhType[hand] = HeldInvType(inv); }
+            dhType = s_dhType[hand];
+        }
+        if (hand == 1) { DominantNoteType1(dhType); }
+        if (hand == 0) {
+            DominantHandStep(inv, g_heldFists[0] != 0, dhType);
+            const unsigned long long armedInv = WieldLeftInv();
+            if (armedInv && inv == armedInv && s_wMapInv != armedInv) {
+                s_wMapInv = armedInv;
+                char wmesh[96] = {};
+                const bool haveName = itemrel::RhMeshName(item, wmesh, sizeof(wmesh));
+                if (WieldLeftArmedGun()) {
+                    // F5b stage 1 (trace 20261211_1900): a GUN needs no row - its hold is the live mirror (wm::Hold). Its finger family is
+                    // published BEFORE WieldLeftUpdate raises the flag below. No family = the left fingers stay tracked, the wield stands.
+                    s_wRow = -1;
+                    const int fam = haveName ? GunFamilyOfMesh(wmesh) : -1;
+                    InterlockedExchange64(&g_gunShotQpc, 0);   // a newly drawn gun never plays the last one's shot
+                    InterlockedExchange(&g_gunWieldFam, fam);
+                    if (fam < 0) {   // 1.2 (trace 20261213_2130): the per-draw line only when the family is missing
+                        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                        LOG("boneblend: [GRIPTHROW] LEFT WIELD (GUN) item %p (InventoryItem %p) mesh '%s' -> placed from the LEFT drawn socket "
+                            "as the live mirror of the right hold (axis %d) | left fingers: *** NO FAMILY for this mesh (or the name did not "
+                            "read) - the left fingers stay TRACKED ***", reinterpret_cast<void*>(item), reinterpret_cast<void*>(inv),
+                            haveName ? wmesh : "?", kWmAxis);
+                    }
+                } else if (WieldLeftArmedThrowable()) {
+                    // left-handed mode fix round 2 (trace 20261213_1904): a THROWABLE needs no row - its hold is the live mirror of the right
+                    // hold (Jay's posed rel when it has a throwable_poses row), its fingers the posed row mirrored. Left only once its grip
+                    // element is known (s_wThrOk, set below before the "not placed" skip).
+                    s_wRow = -1;
+                    s_wThrInv = armedInv;
+                    s_wThrOk = -1;
+                    s_wThrAxis = -1;
+                    InterlockedExchange(&g_gunWieldFam, -1);
+                    const int tpr = haveName ? ThrowPoseRowFor(wmesh) : -2;
+                    if (tpr < 0) {   // 1.2 (trace 20261213_2130): the per-draw line only when the posed row is missing
+                        // [PROBE: DOMHAND] gate=dominant_hand  site=HEADSET  log-only=no
+                        LOG("boneblend: [DOMHAND] LEFT WIELD (THROWABLE) item %p (InventoryItem %p) mesh '%s' -> the live mirror of the right "
+                            "hold in the LEFT drawn socket | *** no throwable_poses row: the game's hold mirrored, the left fingers stay "
+                            "TRACKED ***", reinterpret_cast<void*>(item), reinterpret_cast<void*>(inv), haveName ? wmesh : "?");
+                    }
+                } else {
+                    InterlockedExchange(&g_gunWieldFam, -1);
+                    const bool mapped = haveName && LidHandWieldMap(wmesh, s_wMap, &s_wRow);
+                    if (!mapped) {
+                        s_wRow = -1;
+                        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                        LOG("boneblend: [GRIPTHROW] LEFT WIELD item %p (InventoryItem %p) mesh '%s' -> *** NO GRIP ROW (or the name did not "
+                            "read) - it stays drawn in the RIGHT hand ***", reinterpret_cast<void*>(item), reinterpret_cast<void*>(inv),
+                            haveName ? wmesh : "?");
+                    }   // (the per-draw "grip row found" line cut for 1.2, trace 20261213_2130)
+                }
+            }
+            const int wrow = (armedInv && inv == armedInv && s_wMapInv == armedInv) ? s_wRow : -1;
+            // RUN F5B1 fix (trace 20261211_2000): a DIFFERENT item in hand 0 while a wield is armed - its ItemType, so the grapple's
+            // hook (47) holds the wield over instead of ending it (a gun; a melee too since trace 20261211_2015). Same object + vcall as
+            // the classify block below (INV-644), once per InventoryItem (cached). COST: nothing without an armed wield; then one compare
+            // per update + one vcall per new item.
+            int hand0Type = -1;
+            if (armedInv && inv && inv != armedInv && g_heldFists[0] == 0) {
+                static unsigned long long s_hkInv = 0;
+                static int s_hkType = -1;
+                if (s_hkInv != inv) {
+                    s_hkInv = inv;
+                    s_hkType = -1;
+                    bool tOk = false;
+                    const uintptr_t hA8 = SafeReadPtr(item + 0xa8);
+                    const uintptr_t hB0 = SafeReadPtr(item + 0xb0);
+                    if (hA8 && hB0) {
+                        const int t = SafeVCallDescItemType(reinterpret_cast<void*>(hB0 + 0x58), &tOk);
+                        if (tOk) { s_hkType = t; }
+                    }
+                }
+                hand0Type = s_hkType;
+            }
+            // no row = not left (the weapon stays right) for melee; an armed GUN is raised without one (WieldLeftUpdate)
+            // fix round 2: an armed throwable is raised only once its placement is known (s_wThrOk 1)
+            const bool thrPlaceable = armedInv && inv == armedInv && s_wThrInv == armedInv && s_wThrOk == 1;
+            wieldL = WieldLeftUpdate(inv, g_heldFists[0] != 0, wrow, hand0Type, thrPlaceable);
+            DominantHandAfter(inv, g_heldFists[0] != 0, wieldL, dhType);   // left-handed mode: a weapon drawn RIGHT (holsters normal)
+        }
         bool itemBlockRan = false;
         if (C.item != item || C.inv != inv) {
             // g_elemId has a resolver (HolderIdProbe's) that does not set g_elemNum - resolve the count export here, once, rather
@@ -19732,11 +20081,24 @@ void ItemCtlPlace(void* ent)
         // [LOADBEARING: rig_two_hand_grip] which item the right hand holds NOW - separate from the classify call because this
         // block's cache survives an empty slot, so the same pointer coming back would never re-classify. One compare.
         if (hand == 0) { TwoHandNoteHeld(item); }
+        // left-handed mode fix round 2 (trace 20261213_1904): an armed throwable's placement is known now (this item's grip element, the
+        // classify block above) - left from the next update if the placement carries it, else it stays drawn in the RIGHT hand. Once per
+        // armed item. COST: one compare per update; an event.
+        if (hand == 0 && s_wThrOk < 0 && s_wThrInv != 0 && inv == s_wThrInv && WieldLeftInv() == inv && WieldLeftArmedThrowable()) {
+            s_wThrOk = (C.holderId >= 0 || C.virt) ? 1 : 0;
+            if (!s_wThrOk) {   // 1.2 (trace 20261213_2130): only NOT PLACEABLE - the "placed LEFT" line cut
+                // [PROBE: DOMHAND] gate=dominant_hand  site=HEADSET  log-only=no
+                LOG("boneblend: [DOMHAND] LEFT WIELD (THROWABLE) InventoryItem %p '%s': grip element %d%s -> *** NOT PLACEABLE (no grip "
+                    "element) - it stays drawn in the RIGHT hand and throws from the right ***", reinterpret_cast<void*>(inv), C.cls,
+                    C.holderId, C.virt ? " (virtual holder)" : "");
+            }
+        }
         if (C.holderId < 0 && !C.virt) { ++s_noholder[hand]; continue; }
 
         // >>> THE GRIP COMES FROM THE HAND THE ENGINE PLACES THIS ITEM FROM,
         // not from the slot it happens to sit in. <<<
-        const int gs = (C.gripSide == kGripSideL) ? kGripSideL : kGripSideR;
+        // step 2 W2 (trace 20261211_1530): the left-wielded weapon (hand 0) is placed from the LEFT grip.
+        const int gs = (wieldL || C.gripSide == kGripSideL) ? kGripSideL : kGripSideR;
         MeleeGripSnapshot g;
         if (!MeleeGripRead(gs, &g)) { ++s_nosnap[hand]; continue; }
 
@@ -19767,7 +20129,97 @@ void ItemCtlPlace(void* ent)
         bool  usedRel = false;
         // [GUNHAND] (diag_gun_hand): copies of what the rel path used, published after the write below.
         float ghRelR[9] = {}, ghRelT[3] = {}, ghWrist[3] = {};
-        if (ItemPlaceRel) {
+        if (wieldL) {
+            // ---- STEP 2 W2: THE LEFT-WIELDED WEAPON (trace 20261211_1530) ----
+            // Holder = D_L x T x P. D_L = the drawn LEFT socket (RigDrawnHolderRead(1), the frame lidhand's left carry uses); T = the item
+            // row's own mirror (rel_L x inv(rel_R), LidHandWieldMap); P = the engine's live RIGHT hold in the right socket frame,
+            // [relR | relT - hhT_R] (the same rel and the same socket point the right placement uses). At the ready hold P is the row's own
+            // right hold (scratch/wieldrows.py: one exact constant per family), so the weapon sits exactly as Jay's approved left carry.
+            // No rel / no left socket = no write this update (the engine's right-hand placement stands), counted, named once.
+            static long s_wPlaced = 0, s_wSkip = 0;
+            static volatile LONG s_wSaid = 0, s_wSkipSaid = 0;
+            float relR[9], relT[3], Dl[12];
+            const bool haveRel = itemrel::Get(0, item, relR, relT);
+            const bool haveSock = haveRel && RigDrawnHolderRead(1, Dl);
+            if (!haveSock) {
+                ++s_wSkip;
+                if (InterlockedCompareExchange(&s_wSkipSaid, 1, 0) == 0) {
+                    // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                    LOG("boneblend: [GRIPTHROW] LEFT WIELD NOT PLACED (first time; counted) - %s - the engine's right-hand placement stands "
+                        "this update", !haveRel ? "no right hold (itemrel) captured yet for the item" : "no drawn LEFT socket (the left "
+                        "arm not solving, or its holder local not latched)");
+                }
+                continue;
+            }
+            // left-handed mode fix round 2 (trace 20261213_1904): a THROWABLE's right hold is Jay's posed rel when it has a throwable_poses
+            // row (the right placement's own ThrowPoseRel, same item) - mirrored below like the gun's. COST: one load; posed: 12 copies.
+            const bool wThr = WeaponHandLeftThrowable();
+            if (wThr) { ThrowPoseRel(item, relR, relT); }
+            const float* hh0 = g_handHolderLocal[0];
+            const float P[12] = { relR[0], relR[1], relR[2], relT[0] - hh0[3],
+                                  relR[3], relR[4], relR[5], relT[1] - hh0[7],
+                                  relR[6], relR[7], relR[8], relT[2] - hh0[11] };
+            float X[12], M[12];
+            const bool wGun = WeaponHandLeftGun();
+            if (wThr) {
+                // The throwable's left hold = inv(C_D) x P x F_k (wieldmirror.h, the gun's rule). k = the Holder axis most parallel to the
+                // body's mirror normal (wm::Axis - the rule kWmAxis is the 13 gun rows' answer to), latched at this item's first left
+                // placement so it can never flip between updates. Named once per item with the margin.
+                if (s_wThrAxis < 0) {
+                    s_wThrAxis = dlvr::wm::Axis(P);
+                    const float d = P[s_wThrAxis] * kWmNormal[0] + P[4 + s_wThrAxis] * kWmNormal[1] + P[8 + s_wThrAxis] * kWmNormal[2];
+                    if ((d < 0.0f ? -d : d) < 0.7f) {   // 1.2 (trace 20261213_2130): only a LOW margin is named
+                        // [PROBE: DOMHAND] gate=dominant_hand  site=HEADSET  log-only=no
+                        LOG("boneblend: [DOMHAND] LEFT WIELD (THROWABLE) InventoryItem %p mirror axis %d (|dot| with the mirror normal %.3f "
+                            "*** LOW - no axis is near the mirror normal, the throwable may sit turned ***) | P t (%.4f %.4f %.4f)",
+                            reinterpret_cast<void*>(inv), s_wThrAxis, d < 0.0f ? -d : d, P[3], P[7], P[11]);
+                    }
+                }
+                dlvr::wm::Hold(P, s_wThrAxis, X);
+            } else if (wGun) {
+                // F5b stage 1 (trace 20261211_1900): the GUN's left hold = inv(C_D) x P x F_k (wieldmirror.h) - the live mirror of the right
+                // hold, k = the Holder axis every lid gun row agrees on (kWmAxis, tools/wield_mirror.py: control 0.0002 mm / 0.0000 deg).
+                // Once per armed item: the live P's own axis choice beside it (a cross-check, never used to place) - named only when it
+                // DISAGREES (1.2, trace 20261213_2130: the AGREE line and the LEFT GUN SHOT rocking measure were cut).
+                dlvr::wm::Hold(P, kWmAxis, X);
+                static unsigned long long s_wAxisInv = 0;
+                if (s_wAxisInv != inv) {
+                    s_wAxisInv = inv;
+                    const int liveAxis = dlvr::wm::Axis(P);
+                    if (liveAxis != kWmAxis) {
+                        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                        LOG("boneblend: [GRIPTHROW] LEFT WIELD (GUN) mirror axis %d (the 13 rows' constant) | the live right hold's own choice "
+                            "%d *** DISAGREE - placed with the constant; the gun may sit flipped *** | P t (%.4f %.4f %.4f) -> left hold t (%.4f "
+                            "%.4f %.4f)", kWmAxis, liveAxis, P[3], P[7], P[11], X[3], X[7], X[11]);
+                    }
+                }
+            } else {
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        X[4 * r + c] = s_wMap[4 * r] * P[c] + s_wMap[4 * r + 1] * P[4 + c] + s_wMap[4 * r + 2] * P[8 + c] + (c == 3 ? s_wMap[4 * r + 3] : 0.0f);
+                    }
+                }
+            }
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    M[4 * r + c] = Dl[4 * r] * X[c] + Dl[4 * r + 1] * X[4 + c] + Dl[4 * r + 2] * X[8 + c] + (c == 3 ? Dl[4 * r + 3] : 0.0f);
+                }
+            }
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) { relBasis[3 * r + c] = M[4 * r + c]; }
+                relPos[r] = M[4 * r + 3];
+            }
+            usedRel = true;
+            ++s_rel[hand];
+            ++s_wPlaced;
+            if (InterlockedCompareExchange(&s_wSaid, 1, 0) == 0) {
+                // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+                LOG("boneblend: [GRIPTHROW] LEFT WIELD PLACED (first update; later ones counted) - row %d | the live right hold in the "
+                    "socket frame t (%.4f %.4f %.4f) | the left hold t (%.4f %.4f %.4f), %.1f mm from the left socket | Holder at (%.3f %.3f "
+                    "%.3f) | skipped before it %ld", s_wRow, P[3], P[7], P[11], X[3], X[7], X[11],
+                    std::sqrt(X[3] * X[3] + X[7] * X[7] + X[11] * X[11]) * 1000.0f, M[3], M[7], M[11], s_wSkip);
+            }
+        } else if (ItemPlaceRel) {
             float relR[9], relT[3];
             if (!g.haveDrawn || !g.haveAchieved) { ++s_nobasis[hand]; continue; }
             const bool liveRel = itemrel::Get(hand, item, relR, relT);
@@ -20024,6 +20476,9 @@ void ItemCtlPlace(void* ent)
             if (s_orphOk[hand] > orphOkBefore) { ++s_ok[hand]; }
         } else if (SafeSetWorldApi(s_setW, reinterpret_cast<void*>(item), C.holderId, w)) {
             ++s_ok[hand];
+            // the swing's Holder self-check (trace 20261213_1300): what was written, for swing.cpp's BlFrame to compare with what it reads.
+            // COST: two interlocked increments + 14 stores per slot-0 write.
+            if (hand == 0) { PlacedHolderStash(item, w); }
             // [GUNHAND]: the RIGHT slot's placement, exactly as written. Off: one bool test.
             if (DiagGunHand && hand == 0) {
                 GunHandPublish(item, C.holderId, C.cls, w, ghWrist, ghRelR, ghRelT, g.drawn, usedRel);
@@ -20706,7 +21161,9 @@ void Hold(void* ent)
         g_stabTried = true;
         const char* why = nullptr;
         HMODULE gdm = GetModuleHandleA("gamedll_x64_rwdi.dll");
-        uint32_t* p = gdm ? reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(gdm) + kStabThreshRva) : nullptr;
+        // the loaded build's address: +1BAE4BC on Epic (tools/egl_allowlist.tsv family 16, trace 20261213_1750_epic_six_port), else Steam's
+        const uintptr_t stabRva = ::dlvr::buildrva::Gd(kStabThreshRva);
+        uint32_t* p = gdm ? reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(gdm) + stabRva) : nullptr;
         uint32_t was = 0;
         bool readOk = false;
         if (p) { __try { was = *p; readOk = true; } __except (EXCEPTION_EXECUTE_HANDLER) { readOk = false; } }
@@ -20729,8 +21186,10 @@ void Hold(void* ent)
         }
         // [LOADBEARING: stabiliser threshold] the C07C70 dead zone kept open when looking down (trace 20261117_1600 (B))
         // [PROBE: STABTHRESH] gate=roomscale_enable  site=FLAT  log-only=no
-        LOG("boneblend: [STABTHRESH] gamedll+0x1BAF4BC (C07C70's dead-zone threshold, one xref) %s%s%s", why ? "REFUSED - " : "LIVE: -45.0 -> ",
-            why ? why : "-1000.0 (the walk's spine motion stays out of the view when looking down, as when level)",
+        LOG("boneblend: [STABTHRESH] gamedll+0x%zX (C07C70's dead-zone threshold, one xref; %s build) %s%s%s",
+            static_cast<size_t>(stabRva), ::dlvr::buildrva::BuildName(::dlvr::buildrva::ModuleBuild(::dlvr::buildrva::kGamedll)),
+            why ? "REFUSED - " : "LIVE: -45.0 -> ",
+            why ? why :"-1000.0 (the walk's spine motion stays out of the view when looking down, as when level)",
             why ? " - nothing written, the engine's own -45 stays" : "");
     }
     if (!g_set) { Refuse("the engine export IModelObject::SetElementLocalMatrix is not resolved"); return; }
@@ -20949,8 +21408,12 @@ void __fastcall HookTail(void* ent)
         // [LOADBEARING: rig_cutscene_standdown] a scene owns the look: no solve (counted); the stamp keeps the pad-poll solve down too.
         const bool sceneDown = SceneStandDownOn();
         const bool frozen = sceneDown || PauseFreezeOn();
+        // [LOADBEARING: rig_two_hand_pin] F5b stage 2 (trace 20261212_1030): the hand that HOLDS the gun is solved first, so the support
+        // hand's pin reads this update's gun. Right then left, as always - left then right while a gun is wielded LEFT.
+        const bool leftFirst = !frozen && RigLeftArm && TwoHandSupportRight();
+        if (leftFirst) { SolveArmIk(ArmL()); }
         const bool okR = frozen ? true : SolveArmIk(ArmR());
-        if (!frozen && RigLeftArm) { SolveArmIk(ArmL()); }
+        if (!frozen && RigLeftArm && !leftFirst) { SolveArmIk(ArmL()); }
         if (!sceneDown) { CoopPoseCaptureLocal(); }   // coop_pose sender (trace 20261113_1850) - OFF = one bool test
         if (sceneDown) {
             g_exitSolveMs = GetTickCount64();
@@ -20973,6 +21436,8 @@ void __fastcall HookTail(void* ent)
     // [ITEMCTL] - then the placement itself, so the probe above always reports
     // the ENGINE's result rather than ours.
     ItemCtlPlace(ent);
+    // a gun wielded LEFT: its object (the cull box) onto l_handholder - trace 20261212_1540. No gun left: one load.
+    LeftGunCullTick(ent);
     // [LOADBEARING: rig_two_hand_pin] phase 1b: the gun's holderl relative to the right snapshot it was just built from, and
     // the grab zone around it. Off: one bool test. On: two seqlock snapshot reads + ONE element-world accessor call; the
     // holderl element id is cached HERE per item (final review 2026-10-09: going through HeldItemElementWorld's one-entry
@@ -20984,9 +21449,15 @@ void __fastcall HookTail(void* ent)
         static int s_thHolderId = -1;
         static int s_thPistolFrameId = -1;   // PISTOL two-hand: "Holder" or "holder_0" (trace 20261204_2036)
         static const char* s_thName = "holderl";
+        // F5b stage 2 (trace 20261212_1030): a gun wielded LEFT - rs = the hand that holds the gun (then the LEFT), ls = the support hand
+        // (then the RIGHT). ItemCtlPlace above raised / cleared the wield for this same update. COST: two loads; the mirror frame below is
+        // one accessor call per update, only while a gun is wielded left (a pistol already read it).
+        const bool thSR = WeaponHandLeftGun();
+        float mirrorW[12] = {};
+        bool haveMirror = false;
         MeleeGripSnapshot rs{}, ls{};
-        const bool haveR = MeleeGripRead(kGripSideR, &rs) && rs.haveDrawn && rs.haveAchieved;
-        const bool haveL = MeleeGripRead(kGripSideL, &ls);
+        const bool haveR = MeleeGripRead(thSR ? kGripSideL : kGripSideR, &rs) && rs.haveDrawn && rs.haveAchieved;
+        const bool haveL = MeleeGripRead(thSR ? kGripSideR : kGripSideL, &ls);
         float hl[12] = {};
         bool haveHl = false;
         float barrelW[3] = {};
@@ -21054,9 +21525,10 @@ void __fastcall HookTail(void* ent)
                 // pistol is held (TwoHandWantsPistolFrame: one bool test + one interlocked read)
                 haveHolder = ReadAccessorMtx(g_getWorld, thItem, s_thPistolFrameId, holderW);
             }
+            if (thSR && s_thPistolFrameId >= 0) { haveMirror = ReadAccessorMtx(g_getWorld, thItem, s_thPistolFrameId, mirrorW); }
         }
         TwoHandFeedPlaced(haveR, rs.drawn, rs.achieved, haveHl, hl, s_thName, haveL, ls.pos, haveBarrel, barrelW,
-                          haveL && ls.haveDrawn && ls.haveAchieved, ls.drawn, ls.achieved, haveHolder, holderW);
+                          haveL && ls.haveDrawn && ls.haveAchieved, ls.drawn, ls.achieved, haveHolder, holderW, thSR, haveMirror, mirrorW);
     }
     // INV-516 right-thumb capture: after the whole update (worlds final). Off: one bool test; on: <= 1 Hz.
     RightThumbCaptureProbe();
@@ -21103,8 +21575,12 @@ void __fastcall HookTail(void* ent)
     // with the DRAWN hand basis when both are published (where the hand is seen), else the commanded grip + its basis - one pair,
     // never mixed. Off: one bool test here and one in ReloadTick; on: reload.h ReloadTick's cost.
     if (ManualReload) {
+        // F5b stage 3 (trace 20261212_1500): a gun wielded LEFT - the RIGHT hand's snapshot, r_hand and the gun's grip element go to ReloadTick,
+        // which decides whether the right hand reloads it (else it stands down, as stage 1). leftHolderT stays the LEFT one: the right hand is
+        // mirrored to a virtual left one. COST: one load; a gun wielded left + one accessor call per update (+ lookups once per item / body).
+        const bool rlFlip = WeaponHandLeftGun();
         MeleeGripSnapshot rl{};
-        const bool haveRl = MeleeGripRead(kGripSideL, &rl);
+        const bool haveRl = MeleeGripRead(rlFlip ? kGripSideR : kGripSideL, &rl);
         const bool rlAch = haveRl && rl.haveAchieved && rl.haveDrawn;
         // + the COMMANDED grip point (rl.pos - the left solve publishes it BEFORE the rack lock moves its target, so it stays the
         // controller's: the rack pull is read from it) and l_handholder's translation in l_hand (the mag row's hand bone from the
@@ -21141,8 +21617,48 @@ void __fastcall HookTail(void* ent)
                 ok ? byName : -1, byMap, s_lhId >= 0 ? "the crossbow's bolt rides it"
                                                      : "*** MISMATCH or unresolved - the crossbow's bolt is not carried in the fist ***");
         }
+        // F5b stage 3: r_hand's element (E6(53), checked once per body against the name, as the bow's carry hand) and the held gun's grip
+        // element ("Holder", else "holder_0" - the two-hand block's rule, read here on its own so the reload does not need rig_two_hand_grip).
+        static uintptr_t s_rhBody = 0;
+        static int       s_rhId = -2;   // -2 = not tried on this body
+        if (lhModel != s_rhBody) { s_rhBody = lhModel; s_rhId = -2; }
+        if (rlFlip && lhModel && s_rhId == -2 && ElemMapIsFor(lhModel)) {
+            bool ok = false;
+            const int byName = SafeElemId(reinterpret_cast<void*>(lhModel), "r_hand", &ok);
+            const int byMap = E6(53);
+            s_rhId = (ok && byName >= 0 && byName == byMap) ? byMap : -1;
+            // [PROBE: RELOAD] gate=manual_reload  site=FLAT  log-only=yes
+            LOG("boneblend: [RELOAD] RIGHT HAND for body %p: r_hand by name %d, E6(53) %d -> %s.", reinterpret_cast<void*>(lhModel),
+                ok ? byName : -1, byMap, s_rhId >= 0 ? "it can reload a gun wielded left"
+                                                     : "*** MISMATCH or unresolved - a gun wielded left stands down ***");
+        }
+        static uintptr_t       s_rgItem = 0;
+        static heldmesh::Track s_rgMesh;
+        static int             s_rgId = -1;
+        float rgW[12] = {};
+        bool haveRg = false;
+        if (rlFlip && g_getWorld) {
+            const uintptr_t rgEnt = BoneProbeCapturedEntity();
+            const uintptr_t rgItem = rgEnt ? SafeReadPtr(rgEnt + 0x1020) : 0;   // the RIGHT slot, as ItemCtlPlace and the two-hand block read it
+            if (rgItem) {
+                if (heldmesh::Step(s_rgMesh, itemrel::HeldMeshKeyNow(rgItem), rgItem != s_rgItem)) {   // at most two GetElementID lookups
+                    s_rgItem = rgItem;
+                    bool ok = false;
+                    s_rgId = SafeElemId(reinterpret_cast<void*>(rgItem), "Holder", &ok);
+                    if (!ok) { s_rgId = -1; }
+                    if (s_rgId < 0) {
+                        bool ok0 = false;
+                        s_rgId = SafeElemId(reinterpret_cast<void*>(rgItem), "holder_0", &ok0);
+                        if (!ok0) { s_rgId = -1; }
+                    }
+                }
+                haveRg = s_rgId >= 0 && ReadAccessorMtx(g_getWorld, rgItem, s_rgId, rgW);
+                for (int k = 0; k < 12 && haveRg; ++k) { haveRg = std::isfinite(rgW[k]); }
+            }
+        }
         ReloadTick(ent, haveRl ? (rlAch ? rl.achieved : rl.pos) : nullptr, haveRl ? (rlAch ? rl.drawn : rl.cWorld) : nullptr, rlAch,
-                   haveRl ? rl.pos : nullptr, haveHolderT ? rlHolderT : nullptr, reinterpret_cast<void*>(lhModel), s_lhId);
+                   haveRl ? rl.pos : nullptr, haveHolderT ? rlHolderT : nullptr, reinterpret_cast<void*>(lhModel),
+                   rlFlip ? (s_rhId >= 0 ? s_rhId : -1) : s_lhId, haveRg ? rgW : nullptr);
     } else {
         // manual_reload=0: a crossbow bolt still on l_hand goes home, the crossbow's take / display flags drop (reload.h). COST: four loads.
         ReloadOffTick();
@@ -21907,6 +22423,199 @@ void Apply(uintptr_t a1)
 
 }  // namespace climbturn
 
+// ===== trace 20261210_2050: THE RIGHT STICK TURNS THE VIEW ONLY ON THE GAME's OWN PIPE / POLE (Jay: "Yes, go ahead") =====
+// On a stock pipe hold the game places you round the pipe by the FACING (+4588 / +4592 / +4468 - the fold and the stick's look both move
+// it, Jay's account), while the jump off (+D38930) aims along vfunc +1864 = +4460 when that is more than 30 deg off the facing. So the
+// view turns in +4460 ONLY: a pole OFFSET rides with the head addend after the chase (g_added = head part + offset). Smooth: the pad poll
+// centres the right stick X for the game and publishes the raw X here (x * 90 deg/s past 0.30, the stock pole's own numbers). Snap: the
+// queued snaps go into the offset (snap::Apply would drop them - the ladder owns the look). Body-follows-head pauses on the hold. Off the
+// pipe, on the first update LookController owns the look, the offset goes into all four fields with snap::AddYaw and becomes 0 - the
+// view does not move, the look and the body now face it. Rung ladders (kind 0) and ropes (2 / 3) are not touched. Game update thread,
+// except g_live / g_stickBits / g_padCentred (interlocked, pad poll).
+// [LOADBEARING: POLE-VIEW] on a stock pipe hold this is the ONLY thing that turns the view without moving you round the pipe - the
+//      pad's turn block centres the right stick there (ovr2xr.cpp, PoleViewActive), so without the offset the right stick does nothing.
+//      Proven by +D38930 (the jump reads +1864 = +4460) and +D3BBA0 (the pipe angle moves only from strafe, never from +4460).
+namespace poleview {
+
+constexpr int kLadderGroup  = 7;      // +B9F220's group for every ladder start (ENGINE_ARCH §4a)
+constexpr int kPipeKind     = 1;      // LadderDI +0x36C: 0 ladder, 1 pipe, 2 / 3 ropes
+constexpr long kMaxLines    = 200;    // INV-9
+
+volatile LONG g_live        = 0;      // 1 = the local player is on a pipe hold (game -> pad)
+volatile LONG g_stickBits   = 0;      // the raw right stick X the pad withheld, float bits (pad -> game)
+volatile LONG g_padCentred  = 0;      // pad polls that centred the stick for this (pad -> game, exchanged at END)
+
+float     g_offset    = 0.0f;         // degrees in +4460 beyond the head addend, + = right
+uintptr_t g_obj       = 0;
+bool      g_hold      = false;
+bool      g_said      = false;
+long      g_lines     = 0;
+long      g_holds     = 0;
+ULONGLONG g_holdStart = 0;
+float     g_holdIn    = 0.0f;         // the offset when this hold started
+float     g_stickSum  = 0.0f, g_snapSum = 0.0f;
+long      g_snapStale = 0, g_readFaults = 0;
+long      g_waitUpd   = 0;            // updates off the pipe waiting for LookController
+bool      g_saidWait  = false;
+
+bool Line() { if (g_lines >= kMaxLines) { return false; } ++g_lines; return true; }
+// [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+const char* Cap() { return g_lines == kMaxLines ? "  (line cap reached - further [POLEVIEW] lines are not logged)" : ""; }
+
+// The local player's stock pipe hold. group / kind for the log (-1 = not reached). fault = an SEH fault in the reads.
+bool ReadPipeHold(uintptr_t a1, int& group, int& kind, uintptr_t& ladder, bool& fault)
+{
+    group = -1; kind = -1; ladder = 0; fault = false;
+    __try {
+        group = *reinterpret_cast<const int*>(a1 + 3324);
+        if (group != kLadderGroup) { return false; }
+        const uintptr_t ctl = *reinterpret_cast<const uintptr_t*>(a1 + 3032);
+        if (!ctl || !*reinterpret_cast<const unsigned char*>(ctl + 16)) { return false; }
+        if (!*reinterpret_cast<const uintptr_t*>(ctl + 360)) { return false; }
+        ladder = *reinterpret_cast<const uintptr_t*>(ctl + 368);
+        if (!ladder) { return false; }
+        kind = *reinterpret_cast<const int*>(ladder + 0x36C);
+        return kind == kPipeKind;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fault = true;
+        return false;
+    }
+}
+
+void Drop(const char* why)
+{
+    if (g_offset != 0.0f && Line()) {
+        // [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+        LOG("boneblend: [POLEVIEW] OFFSET DROPPED %+.2f deg - %s (nothing written: it lived only in the camera addend)%s",
+            g_offset, why, Cap());
+    }
+    g_offset = 0.0f;
+    g_hold = false;
+    g_waitUpd = 0;
+    g_saidWait = false;
+    InterlockedExchange(&g_live, 0);
+}
+
+// Called for the LOCAL player (decouple active), after the addend came out of +4460, before snap. Returns: on a pipe hold now.
+// COST per local update: up to six SEH-guarded reads; a log line only on a hold edge.
+bool Begin(uintptr_t a1)
+{
+    if (g_obj != a1) {
+        if (g_obj) { Drop("a new player object (level load / respawn)"); }
+        g_obj = a1;
+        g_hold = false;
+    }
+    int group = -1, kind = -1;
+    uintptr_t ladder = 0;
+    bool fault = false;
+    const bool owned = ClimbInputOwned();
+    const bool pipe = !owned && ReadPipeHold(a1, group, kind, ladder, fault);
+    if (fault) { ++g_readFaults; }
+    if (!g_said) {
+        g_said = true;
+        // [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+        LOG("boneblend: [POLEVIEW] ARMED (logged unconditionally, first local update) - on the game's own pipe / pole (player +3324 group "
+            "%d, ladder group %d; LadderController +3032 active, held LadderDI +368 kind 1) the right stick turns the view only: smooth = "
+            "x * %.0f deg/s past %.2f, snap = comfort_snap_angle; body-follows-head paused; the view's offset is handed to the game's look "
+            "once off the pipe | first read: group %d, kind %d, read fault %d, climbing owns the input %d | player %p",
+            group, kLadderGroup, ::dlvr::poleview::kRateDegS, ::dlvr::poleview::kDeadZone, group, kind, fault ? 1 : 0, owned ? 1 : 0,
+            reinterpret_cast<void*>(a1));
+    }
+    if (pipe && !g_hold) {
+        ++g_holds;
+        g_holdStart = GetTickCount64();
+        g_holdIn = g_offset;
+        g_stickSum = g_snapSum = 0.0f;
+        g_snapStale = 0;
+        InterlockedExchange(&g_padCentred, 0);
+        if (Line()) {
+            // [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+            LOG("boneblend: [POLEVIEW] HOLD START #%ld - on a pipe (LadderDI %p, kind %d, group %d): right stick = view only (%s), "
+                "body-follows-head paused | offset carried in %+.2f deg | read faults so far %ld%s",
+                g_holds, reinterpret_cast<void*>(ladder), kind, group, ComfortTurnMode == 1 ? "snap" : "smooth", g_offset,
+                g_readFaults, Cap());
+        }
+    } else if (!pipe && g_hold) {
+        if (Line()) {
+            // [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+            LOG("boneblend: [POLEVIEW] HOLD END #%ld after %llu ms - group now %d, kind %d%s | offset %+.2f deg (in %+.2f, stick %+.2f, "
+                "snaps %+.2f, stale snaps dropped %ld) | pad polls centred %ld | read faults so far %ld%s",
+                g_holds, static_cast<unsigned long long>(GetTickCount64() - g_holdStart), group, kind,
+                owned ? " (climbing owns the input)" : "", g_offset, g_holdIn, g_stickSum, g_snapSum, g_snapStale,
+                static_cast<long>(InterlockedExchange(&g_padCentred, 0)), g_readFaults, Cap());
+        }
+        g_waitUpd = 0;
+        g_saidWait = false;
+    }
+    g_hold = pipe;
+    InterlockedExchange(&g_live, pipe ? 1 : 0);
+    return pipe;
+}
+
+// Snap mode on the hold: the snaps the pad queued turn the view only. Same stale rule as snap::Apply.
+void TakeSnaps()
+{
+    const LONG steps = InterlockedExchange(&snap::g_steps, 0);
+    if (steps == 0) { return; }
+    const ULONGLONG queued = static_cast<ULONGLONG>(InterlockedCompareExchange64(&snap::g_queuedMs, 0, 0));
+    if (snapturn::QueueStale(GetTickCount64(), queued)) { ++g_snapStale; return; }
+    const float d = static_cast<float>(steps) * snapturn::AngleDeg(ComfortSnapAngle);
+    g_offset += d;
+    g_snapSum += d;
+}
+
+// Smooth mode on the hold: the stick X the pad withheld.
+void StickStep(float dt)
+{
+    if (ComfortTurnMode == 1) { return; }
+    const LONG bits = InterlockedCompareExchange(&g_stickBits, 0, 0);
+    float x = 0.0f;
+    memcpy(&x, &bits, sizeof(x));
+    const float d = ::dlvr::poleview::StickDeg(x, dt);
+    g_offset += d;
+    g_stickSum += d;
+}
+
+// Off the pipe: hand the offset to the game's look on the first update LookController owns it. Before the fold and the chase, where
+// snap::Apply writes (the addend is out of +4460 here, so +4460 takes the offset as the addend gives it up - the view does not move).
+void HandOver(uintptr_t a1)
+{
+    if (g_offset == 0.0f) { return; }
+    uintptr_t iface = 0, vt = 0;
+    const bool look = snap::g_select && snap::ActiveIface(a1, iface, vt) && iface && vt - snap::g_gd == lookpitch::LookVt();
+    if (!look) {
+        ++g_waitUpd;
+        if (!g_saidWait && g_waitUpd >= 600 && Line()) {   // ~4 s at 144 Hz: say once that it is still waiting
+            g_saidWait = true;
+            // [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+            LOG("boneblend: [POLEVIEW] HAND-OVER WAITING %ld updates - the active look controller is not LookController (vt +%llX); "
+                "the offset %+.2f deg stays in the camera addend until it is%s", g_waitUpd,
+                vt ? static_cast<unsigned long long>(vt - snap::g_gd) : 0ull, g_offset, Cap());
+        }
+        return;
+    }
+    float b[4] = {}, a[4] = {};
+    if (!snap::AddYaw(a1, g_offset, b, a)) {
+        if (Line()) {
+            // [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+            LOG("boneblend: [POLEVIEW] HAND-OVER FAULT - the four yaw fields could not be read; nothing written, retried next update "
+                "(offset %+.2f deg stays in the camera addend)%s", g_offset, Cap());
+        }
+        return;
+    }
+    if (Line()) {
+        // [PROBE: POLEVIEW] gate=none (always on)  site=HEADSET  log-only=no
+        LOG("boneblend: [POLEVIEW] HANDED OVER %+.2f deg after %ld update(s) waiting - +4460 camera %.2f -> %.2f | +4468 look %.2f -> "
+            "%.2f | +4588 facing %.2f -> %.2f | +4592 facing target %.2f -> %.2f%s", g_offset, g_waitUpd, b[0], a[0], b[1], a[1],
+            b[2], a[2], b[3], a[3], Cap());
+    }
+    g_offset = 0.0f;
+    g_waitUpd = 0;
+    g_saidWait = false;
+}
+
+}  // namespace poleview
+
 // ===== [YAWSTEP] - DOES THE ENGINE COPY THE HEAD-INCLUSIVE CAMERA YAW BACK ONTO THE BODY? (INV-328, 2026-10-01) =====
 //
 // Jay, D on: the view AND body "jump to the right and stay" on a grapple, a melee throw, a climb and a weapon swap; with D
@@ -22128,6 +22837,7 @@ namespace follow {
 
 headfollow::State g_s;
 float     g_addend = 0.0f;   // what D2 adds to +4460 after the chase this update
+bool      g_poleHold = false;   // trace 20261210_2050: set by Hook - on the game's own pipe hold the fold holds (camyaw::poleview)
 bool      g_saidFirst = false, g_saidRefused = false, g_wasPaused = false;
 ULONGLONG g_winStart = 0;
 long long g_folded = 0, g_paused = 0, g_off = 0, g_faults = 0, g_selFaults = 0;
@@ -22283,12 +22993,7 @@ constexpr unsigned char kBodyRefHead[17] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57,
                                              0x20, 0x48, 0x63, 0x99, 0xC0, 0x01, 0x00, 0x00 };   // ... movsxd rbx,[rcx+1C0h] (+448)
 BodyRefFn g_bodyRef = nullptr;
 int       g_bodyRefState = 0;          // 0 = not resolved yet, 1 = armed, -1 = refused (the old behaviour continues)
-bool      g_lobSkipping = false;
-long long g_lobRunUpd = 0, g_lobFaults = 0;
-int       g_lobRunType = -1;
-ULONGLONG g_lobRunStart = 0;
-long      g_lobLines = 0;
-constexpr long kLobMaxLines = 500;     // INV-9
+long long g_lobFaults = 0;
 
 bool BodyRefHeadMatches(uintptr_t addr)
 {
@@ -22338,30 +23043,61 @@ bool LookOnBody(uintptr_t a1, int& jumpType)
     return r;
 }
 
-void LookOnBodyNote(bool skipping, int jumpType)
+// ZIPLINE RIDE (trace 20261213_1720; users: ziplines by hand "can lead to" the wall-kick over-rotation; Jay: "Yes"). While the
+// ZipLineController (player+3240) is active (+16), LookController slot +80 (+D44AB0) returns the BODY direction as the look's reference
+// and +D45F70 returns 1, so the look's yaw window is the ride's (+D45B90: +-35 riding, +5 / -15 at the mount; ENGINE_ARCHITECTURE §13) -
+// INV-753's condition WITHOUT +D57B10, which reads only the MoveController jump type. On those updates the facing write is skipped too.
+// [LOADBEARING: HEAD-FOLLOW] part of the same gate as LookOnBody: without it a ride spins whenever the head is turned past the window.
+// COST per local LookController update (when +D57B10 is false): two guarded reads; RttiClassNameOf only when the pointer changes.
+constexpr uintptr_t kZipCtlSlot = 3240, kZipCtlActive = 16;   // player+0xCA8 (climbing.cpp kZipCtlSlot); +16 = active (+D44AB0 / +D45F70)
+uintptr_t g_zipSeen = 0;          // the controller pointer last RTTI-checked (game thread only)
+bool      g_zipOk = false;        // g_zipSeen is a ZipLineController
+long long g_zipFaults = 0;
+
+bool ZipCtlRead(uintptr_t a1, uintptr_t& zc)
 {
-    if (skipping) {
-        if (!g_lobSkipping) {
-            g_lobSkipping = true;
-            g_lobRunUpd = 0;
-            g_lobRunType = jumpType;
-            g_lobRunStart = GetTickCount64();
-        }
-        ++g_lobRunUpd;
-        return;
-    }
-    if (g_lobSkipping) {
-        g_lobSkipping = false;
-        if (g_lobLines < kLobMaxLines) {
-            ++g_lobLines;
-            // [PROBE: HEADFOLLOW] gate=comfort_body_follows_head  site=HEADSET  log-only=no
-            LOG("boneblend: [HEADFOLLOW] LOOK-ON-BODY #%ld: facing write skipped for %lld updates (%llu ms), move jump type %d at the "
-                "start | engine-call faults so far %lld%s",
-                g_lobLines, g_lobRunUpd, static_cast<unsigned long long>(GetTickCount64() - g_lobRunStart), g_lobRunType,
-                g_lobFaults, g_lobLines == kLobMaxLines ? "  (line cap reached - further episodes are not logged)" : "");
-        }
+    __try {
+        zc = *reinterpret_cast<const uintptr_t*>(a1 + kZipCtlSlot);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        zc = 0;
+        return false;
     }
 }
+
+bool ZipActiveRead(uintptr_t zc, bool& active)
+{
+    __try {
+        active = *reinterpret_cast<const volatile unsigned char*>(zc + kZipCtlActive) != 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        active = false;
+        return false;
+    }
+}
+
+bool ZipLookOnBody(uintptr_t a1)
+{
+    uintptr_t zc = 0;
+    if (!ZipCtlRead(a1, zc)) { ++g_zipFaults; return false; }
+    if (!zc) { return false; }
+    if (zc != g_zipSeen) {
+        char cls[96] = {};
+        g_zipOk = RttiClassNameOf(zc, cls, sizeof(cls)) && strcmp(cls, "ZipLineController") == 0;
+        g_zipSeen = zc;
+        // [PROBE: HEADFOLLOW] gate=comfort_body_follows_head  site=HEADSET  log-only=no
+        LOG("boneblend: [HEADFOLLOW] LOOK-ON-BODY ZIPLINE (logged unconditionally, once per controller) player+0xCA8 = %p, class '%s' -> %s",
+            reinterpret_cast<void*>(zc), cls[0] ? cls : "(unreadable)",
+            g_zipOk ? "ARMED: while the ride is active (+16) the body-facing write is skipped (trace 20261213_1720)"
+                    : "*** NOT ZipLineController - REFUSED: the facing write runs through a ride as before, a ride can still spin ***");
+    }
+    if (!g_zipOk) { return false; }
+    bool active = false;
+    if (!ZipActiveRead(zc, active)) { ++g_zipFaults; return false; }
+    return active;
+}
+
+// (LookOnBodyNote - the per-episode LOOK-ON-BODY #n line and its episode state - cut for 1.2, trace 20261213_2130)
 
 // trace 20261128_1430 B2: the fold's physical-climbing state - in a hold (ref = the fold at the grab, weight = how far the head is turned
 // away from the wall) and the catch-up after it. Game thread only (Before).
@@ -22380,7 +23116,8 @@ void Before(uintptr_t a1, float h, float dt)
     const bool on = ComfortBodyFollowsHead;
     uintptr_t vt = 0;
     bool fault = false;
-    const bool owned = on && snap::LookOwned(a1, vt, fault);
+    // trace 20261210_2050: not owned on the game's own pipe hold - the fold and the facing write move you round the pipe (Jay).
+    const bool owned = on && !g_poleHold && snap::LookOwned(a1, vt, fault);
     const float prevFolded = g_s.folded;
     const unsigned long long prevObj = g_s.obj;
     if (g_cf.obj != a1) { g_cf = ClimbFold{}; g_cf.obj = a1; }
@@ -22436,8 +23173,10 @@ void Before(uintptr_t a1, float h, float dt)
     float bodyTurn = g_s.folded;
     // Wall-kick spin fix (trace 20261119_2215): not while the engine clamps the look onto the body - see LookOnBody.
     int lobJump = -1;
-    const bool lookOnBody = on && owned && foldOk && LookOnBody(a1, lobJump);
-    LookOnBodyNote(lookOnBody, lobJump);
+    const bool lookOnBodyMove = on && owned && foldOk && LookOnBody(a1, lobJump);
+    // trace 20261213_1720: a zipline ride holds the look round the body by another path - see ZipLookOnBody.
+    const bool lookOnBodyZip = on && owned && foldOk && !lookOnBodyMove && ZipLookOnBody(a1);
+    const bool lookOnBody = lookOnBodyMove || lookOnBodyZip;
     if (on && owned && foldOk && !lookOnBody && !climbing) {   // trace 20261128_1430 B2: the neck-hold facing write stays off in a hold
         bodyTurn = FacingWithNeck(a1, h, g_s.folded, dt);
     } else {
@@ -22730,12 +23469,25 @@ void __fastcall Hook(void* self, float dt, char reset)
     if (pitchOn && isLocal) {
         lookpitch::Anchor(a1);
     }
+    // trace 20261210_2050: on the game's own pipe / pole the right stick turns the view only (poleview above). Off a pipe this is
+    // false and every line below runs exactly as before.
+    const bool pole = local && poleview::Begin(a1);
     if (snapOn && isLocal) {
-        snap::Apply(a1);
+        if (pole) {
+            poleview::TakeSnaps();   // the ladder owns the look - snap::Apply would drop them; they turn the view only
+        } else {
+            snap::Apply(a1);
+        }
     }
     if (climbOn && isLocal) {   // trace 20261205_1815: the pole turn's view part (snap's own write, + = right)
         climbturn::Apply(a1);
     }
+    if (pole) {
+        poleview::StickStep(dt);
+    } else if (local) {
+        poleview::HandOver(a1);   // nothing unless an offset is left from a hold
+    }
+    follow::g_poleHold = pole;
     if (isLocal && !yawOn && ComfortBodyFollowsHead && !follow::g_saidRefused) {
         follow::g_saidRefused = true;
         // [PROBE: HEADFOLLOW] gate=comfort_body_follows_head  site=HEADSET  log-only=no
@@ -22765,11 +23517,16 @@ void __fastcall Hook(void* self, float dt, char reset)
             g_added = 0.0f;
             g_addedObj = 0;
         }
+        if (poleview::g_obj == a1) {   // trace 20261210_2050: the pole offset lived only in that addend
+            poleview::Drop("the player is no longer the local one with the decouple active");
+            poleview::g_obj = 0;
+        }
         return;
     }
     lookspring::After(a1, cutscene::g_vt);   // the buggy's look spring skipped (VehicleController only) - before D2 re-adds the head
     // D2: the camera-only part of the head yaw - all of h with comfort_body_follows_head off, h - folded with it on.
-    const float add = follow::g_addend;
+    // trace 20261210_2050: + the pole view's offset (0 off a pipe unless a hand-over is still waiting).
+    const float add = follow::g_addend + poleview::g_offset;
     const float before = *cam;
     *cam = before + add;
     g_added = add;
@@ -22777,7 +23534,7 @@ void __fastcall Hook(void* self, float dt, char reset)
     ++g_writes;
     if (CamHookRendPoseWanted()) {   // [RENDPOSE] R1: what this update put into the camera look, and the head yaw it came from
         const float syq[4] = { sy.x, sy.y, sy.z, sy.w };
-        CamHookRendPosePush(*cam, add, syq);
+        CamHookRendPosePush(*cam, follow::g_addend, syq);   // h = the HEAD part only (its vehicle pick pairs it with the head)
     }
 
     if (!DiagCamYaw) {
@@ -24866,6 +25623,10 @@ void __fastcall HookCorrectItem(void* entity, int hand)
                     if (ItemRelHold > 0) { playertail::itemrel::NoteSpeed(e); }
                     playertail::itemrel::Capture(hand, item, body, viaVirt ? -1 : hid,
                                                  SafeReadPtr(item), viaVirt ? 2 : (viaH0 ? 1 : 0), relatch);
+                    // The weapon-effect relink's latch (weaponfx.cpp, trace 20261211_1603): the ENGINE's holder vs root, here -
+                    // after CorrectItemPosition, before our HookTail write (D-99). A real "Holder" only. Read-only; no-op until
+                    // the call site is patched. COST: ~12 guarded reads + one accessor + a 3x3 inverse per hand per update.
+                    if (!viaVirt && !viaH0 && hid >= 0) { ::dlvr::WeaponFxNote(hand, item, hid); }
                     if (viaVirt) {
                         static uintptr_t s_vhLogged[2] = {};
                         static long      s_vhOkLines   = 0;
@@ -25426,6 +26187,21 @@ void SnapTurnQueue(int dir)
     // fresh step with an older time than the one written for it.
     InterlockedExchange64(&camyaw::snap::g_queuedMs, static_cast<LONGLONG>(GetTickCount64()));
     InterlockedExchangeAdd(&camyaw::snap::g_steps, dir > 0 ? 1 : -1);
+}
+
+// trace 20261210_2050 (camyaw::poleview): the pad poll's side of the pipe-hold view turn. COST: one interlocked read / two writes.
+bool PoleViewActive()
+{
+    return InterlockedCompareExchange(&camyaw::poleview::g_live, 0, 0) != 0;
+}
+
+void PoleViewStick(float x, bool centred)
+{
+    LONG bits = 0;
+    static_assert(sizeof(bits) == sizeof(x), "float is 32-bit");
+    memcpy(&bits, &x, sizeof(bits));
+    InterlockedExchange(&camyaw::poleview::g_stickBits, bits);
+    if (centred) { InterlockedIncrement(&camyaw::poleview::g_padCentred); }
 }
 
 // trace 20261205_1815: the pole turn's view part (camyaw::climbturn). Game tick thread (climbing.cpp's pole block).
@@ -36629,7 +37405,9 @@ void SubtreeGripWatch()
     for (int h = 0; h < 2; ++h) {
         // g_lastItem is indexed [0]=right [1]=left, the same order as SubtreePin.side.
         const uintptr_t item = static_cast<uintptr_t>(g_lastItem[h]);
-        const LONG fists = item ? g_heldFists[h] : 0;
+        // step 2 W3 (trace 20261211_1530): while hand 0's weapon is drawn in the LEFT hand, the right hand is an empty hand - the fists'
+        // branch (its pins ours, finger tracking). Part of the key, so a flip re-latches. COST: one load.
+        const LONG fists = item ? ((g_heldFists[h] || (h == 0 && WeaponHandLeft())) ? 1 : 0) : 0;
         if (item == g_gripItem[h] && fists == s_gripFists[h]) { continue; }
         g_gripItem[h] = item;
         s_gripFists[h] = fists;
@@ -36927,11 +37705,63 @@ void SubtreeRestApply(void* mats)
 // over the pins that function just wrote (have, not suppressed), so the empty-hand rule is overridden only while gripping and
 // SubtreeRestApply itself is untouched (S-47). COST: not gripping = TwoHandLeftFingerT's two bool tests + one interlocked read;
 // gripping = one QPC + 16 x (Rodrigues + slerp + 12-float copy), on a path that runs ~11,800 passes a second.
+// F5b stage 2 (trace 20261212_1030): a gun wielded LEFT - the RIGHT hand's 17 pins get the same grip: each right authored pin is turned
+// into the left one (stage 1's finger constants), goes through the left hand's own path, and the result is turned back. The left
+// hand (the gun's) is not written: GunWieldFingersApply owns it. COST, gripping only: 17 x (the left path + four 3x4 products).
+void TwoHandFingersApplyRight(void* mats, float t)
+{
+    static int s_pin[17], s_tab[17];   // wm's pin order: the right pin index, and the generated finger row (-1 = hand1, the palm bone)
+    static volatile LONG s_init = 0, s_claim = 0, s_bad = 0;
+    if (!s_init) {
+        if (InterlockedCompareExchange(&s_claim, 1, 0) != 0) { return; }   // another pass thread is resolving the pins
+        const float (*p2)[9] = nullptr; const float (*t2)[3] = nullptr; const float (*r2)[9] = nullptr;
+        const char* const* nR = nullptr; const char* const* nL = nullptr; const char* m2 = nullptr;
+        int missing = 17;
+        if (LidHandPinCount() == 17 && LidHandPoseData(0, 0, &p2, &t2, &r2, &nR, &m2) && LidHandPoseData(0, 1, &p2, &t2, &r2, &nL, &m2)) {
+            missing = 0;
+            for (int j = 0; j < 17; ++j) {
+                s_pin[j] = -1;
+                for (int i = 0; i < kSubtreePinCount; ++i) {
+                    if (kSubtreePins[i].side == 0 && std::strcmp(kSubtreePins[i].name, nR[j]) == 0) { s_pin[j] = i; break; }
+                }
+                s_tab[j] = j == 0 ? -1 : TwoHandFingerRow(nL[j]);
+                if (s_pin[j] < 0 || (j > 0 && s_tab[j] < 0)) { ++missing; }
+            }
+        }
+        InterlockedExchange(&s_bad, missing ? 1 : 0);
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("boneblend: [GRIPTHROW] RIGHT SUPPORT FINGERS %s - %d of 17 pins matched by name",
+            missing ? "*** REFUSED: the right hand's fingers stay tracked on a gun wielded left ***" : "READY: the two-hand grip, mirrored",
+            17 - missing);
+        MemoryBarrier();
+        InterlockedExchange(&s_init, 1);
+    }
+    if (s_bad) { return; }
+    for (int j = 0; j < 17; ++j) {
+        const int i = s_pin[j];
+        if (!g_pinHave[i] || g_pinSuppressed[i]) { continue; }
+        const int pe = g_pinElem[i];
+        const float* A = g_pinAuthored[i];
+        if (pe < 0 || (A[0] == 0.0f && A[1] == 0.0f && A[2] == 0.0f)) { continue; }   // a dropped authored pose is never mirrored
+        float authL[12], outL[12], out[12];
+        wm::Finger(j, A, authL);
+        if (j == 0 ? !TwoHandLeftPalm1Local(authL, t, outL) : !TwoHandLeftFingerLocal(s_tab[j], authL, t, outL)) { continue; }
+        thm::FingerToRight(j, outL, out);
+        __try {
+            float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(pe) * kBoneStride);
+            for (int k = 0; k < 12; ++k) { m[k] = out[k]; }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            InterlockedIncrement64(&g_pinRefused);
+        }
+    }
+}
+
 void TwoHandFingersApply(void* mats)
 {
     if (!mats || !RigSubtreeRest || !RigSubtreeFingers) { return; }
     float t = 0.0f;
     if (!TwoHandLeftFingerT(&t)) { return; }
+    if (TwoHandSupportRight()) { TwoHandFingersApplyRight(mats, t); return; }   // COST: one load while gripping
     static int  s_row[kSubtreePinCount];
     static bool s_rowInit = false;
     // [LOADBEARING: rig_two_hand_rifle_pose] fix round 1 (pump plan 2026-11-04 Task 2, ruling R9): the left palm bone l_hand1's pin
@@ -37161,7 +37991,8 @@ static bool RlfRowCheck(int ri)
     }
     const bool refused = have != 16 || worst > 0.02f;
     InterlockedExchange(&g_rlfRefused[ri], refused ? 1 : 0);
-    if (InterlockedCompareExchange(&g_rlfChecked[ri], 1, 0) == 0) {
+    // 1.2 (trace 20261213_2130): the once-per-row latch stays; the line prints only for a REFUSED row (CHECKED cut)
+    if (InterlockedCompareExchange(&g_rlfChecked[ri], 1, 0) == 0 && refused) {
         // [PROBE: RELOAD] gate=manual_reload  site=FLAT  log-only=no
         LOG("reload: [RELOAD] FINGERS row %s (%s) %s - %d of 16 left finger pins matched by name; largest difference between the "
             "row's rest rotation and the authored pin %.5f (%s) [refused above 0.02, or under 16 pins].", row->key,
@@ -37172,6 +38003,78 @@ static bool RlfRowCheck(int ri)
     }
     return true;
 }
+// F5b stage 3 (trace docs/traces/20261212_1500_f5b3_right_reload.md): the reload's finger writers below are built on the LEFT pins. While the
+// RIGHT hand reloads (ReloadHandRight) each left pin i stands for its right twin (the same name's right pin, LidHandPoseData's order): the
+// twin's authored pose is turned into a left one (wm::Finger), the left path runs on it, and the result is turned back (thm::FingerToRight)
+// - TwoHandFingersApplyRight's rule. right = false: pin i itself, today's tests. COST: right only, two 3x4 products per pin.
+static bool RlTwin(int i, int* j, int* iR)
+{
+    static signed char s_j[kSubtreePinCount], s_r[kSubtreePinCount];
+    static volatile LONG s_init = 0, s_claim = 0;
+    if (!s_init) {
+        if (InterlockedCompareExchange(&s_claim, 1, 0) != 0) { return false; }   // another pass thread is resolving the pins
+        const float (*p2)[9] = nullptr; const float (*t2)[3] = nullptr; const float (*r2)[9] = nullptr;
+        const char* const* nR = nullptr; const char* const* nL = nullptr; const char* m2 = nullptr;
+        for (int k = 0; k < kSubtreePinCount; ++k) { s_j[k] = -1; s_r[k] = -1; }
+        int matched = 0;
+        if (LidHandPinCount() == 17 && LidHandPoseData(0, 0, &p2, &t2, &r2, &nR, &m2) && LidHandPoseData(0, 1, &p2, &t2, &r2, &nL, &m2)) {
+            for (int jj = 0; jj < 17; ++jj) {
+                int l = -1, r = -1;
+                for (int k = 0; k < kSubtreePinCount; ++k) {
+                    if (kSubtreePins[k].side == 1 && std::strcmp(kSubtreePins[k].name, nL[jj]) == 0) { l = k; }
+                    if (kSubtreePins[k].side == 0 && std::strcmp(kSubtreePins[k].name, nR[jj]) == 0) { r = k; }
+                }
+                if (l >= 0 && r >= 0) { s_j[l] = static_cast<signed char>(jj); s_r[l] = static_cast<signed char>(r); ++matched; }
+            }
+        }
+        // [PROBE: RELOAD] gate=manual_reload  site=FLAT  log-only=yes
+        LOG("boneblend: [RELOAD] RIGHT HAND FINGERS %s - %d of 17 left / right pin pairs matched by name",
+            matched == 17 ? "READY: the reload's finger poses, mirrored" : "*** a pin without its twin keeps the right hand's own pose ***",
+            matched);
+        MemoryBarrier();
+        InterlockedExchange(&s_init, 1);
+    }
+    if (i < 0 || i >= kSubtreePinCount || s_r[i] < 0) { return false; }
+    *j = s_j[i];
+    *iR = s_r[i];
+    return true;
+}
+// The pin a reload writer writes for left pin i: its authored pose as a LEFT one (authL), its element (pe) and the twin order (tj, -1 = none).
+static bool RlPinBegin(int i, bool right, float authL[12], int* pe, int* tj)
+{
+    if (!right) {
+        if (!g_pinHave[i] || g_pinSuppressed[i] || g_pinElem[i] < 0) { return false; }
+        for (int k = 0; k < 12; ++k) { authL[k] = g_pinAuthored[i][k]; }
+        *pe = g_pinElem[i];
+        *tj = -1;
+        return true;
+    }
+    int j = -1, r = -1;
+    if (!RlTwin(i, &j, &r) || !g_pinHave[r] || g_pinSuppressed[r] || g_pinElem[r] < 0) { return false; }
+    const float* A = g_pinAuthored[r];
+    if (A[0] == 0.0f && A[1] == 0.0f && A[2] == 0.0f) { return false; }   // a dropped authored pose is never mirrored
+    wm::Finger(j, A, authL);
+    *pe = g_pinElem[r];
+    *tj = j;
+    return true;
+}
+static void RlPinWrite(void* mats, int pe, int tj, const float outL[12], int* written)
+{
+    float outR[12];
+    const float* w = outL;
+    if (tj >= 0) {
+        thm::FingerToRight(tj, outL, outR);
+        w = outR;
+    }
+    __try {
+        float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(pe) * kBoneStride);
+        for (int k = 0; k < 12; ++k) { m[k] = w[k]; }
+        ++*written;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement64(&g_pinRefused);
+    }
+}
+
 // THE PUMP SHOTGUN's loading animation (pump plan 2026-11-04 Task 4, ledger ruling R9): while reload.cpp publishes a pump anim frame
 // (ReloadPumpAnim - a cycle playing, or the HOLD = cycle 1 frame 1 while shells are held) the 16 left finger pins take that frame's LOCAL
 // rotation (Jay's C13, reload_pump_anim.inc via reload_hands.h - an inline table, one copy across TUs) and l_hand1 (the palm, parent of
@@ -37184,7 +38087,7 @@ static bool RlfRowCheck(int ri)
 // (reload_hands.h - reload::PumpAnimFrame / kPumpAnim, an inline table - is included at the top of this file.)
 // PS2 smoothing (Jay: "framey"): frame is a FLOAT - each pin's rotation is frame k's and k + 1's blended (reload_hands.h LerpRot9).
 // COST: + 17 x (9 mul-adds + 2 sqrt + a cross) per pass.
-static void PumpFingersApply(void* mats, int cycle, float frame)
+static void PumpFingersApply(void* mats, int cycle, float frame, bool rh)
 {
     if (!RigSubtreeRest || !RigSubtreeFingers) {
         static volatile LONG s_saidOff = 0;
@@ -37244,22 +38147,17 @@ static void PumpFingersApply(void* mats, int cycle, float frame)
     int written = 0;
     for (int i = 0; i < kSubtreePinCount; ++i) {
         const bool palm1 = i == s_palm1;
-        if ((s_f[i] < 0 && !palm1) || !g_pinHave[i] || g_pinSuppressed[i]) { continue; }
-        const int pe = g_pinElem[i];
-        if (pe < 0) { continue; }
+        if (s_f[i] < 0 && !palm1) { continue; }
+        float A[12];
+        int pe = -1, tj = -1;
+        if (!RlPinBegin(i, rh, A, &pe, &tj)) { continue; }   // F5b stage 3: the right twin while the right hand reloads
         float r9[9], out[12];
         const float* ra = palm1 ? af.palm1 : af.fingers[s_f[i]].pose;
         const float* rb = palm1 ? af2.palm1 : af2.fingers[s_f[i]].pose;
         if (ft > 0.0f) { reload::LerpRot9(ra, rb, ft, r9); }
         else { for (int k = 0; k < 9; ++k) { r9[k] = ra[k]; } }
-        twohand::FingerBlend(g_pinAuthored[i], r9, 1.0f, out);
-        __try {
-            float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(pe) * kBoneStride);
-            for (int k = 0; k < 12; ++k) { m[k] = out[k]; }
-            ++written;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            InterlockedIncrement64(&g_pinRefused);
-        }
+        twohand::FingerBlend(A, r9, 1.0f, out);
+        RlPinWrite(mats, pe, tj, out, &written);
     }
     ReloadNotePumpFingerPass(written);   // the consumer's own count ([PUMP] SHELL IN / the 5 s line)
 }
@@ -37272,7 +38170,7 @@ static void PumpFingersApply(void* mats, int cycle, float frame)
 // [LOADBEARING: manual reload double-barrel] the left hand's grip on the barrels / the shells - without it the fingers stay open.
 // COST: no double-barrel anim = ReloadDbAnim's one bool test + one volatile load; on = 17 x (a 9-float lerp + Gram-Schmidt + a 12-float
 // write) per pass + one interlocked add pair.
-static void DbFingersApply(void* mats, int anim, float frame)
+static void DbFingersApply(void* mats, int anim, float frame, bool rh)
 {
     if (!RigSubtreeRest || !RigSubtreeFingers) {
         static volatile LONG s_saidOff = 0;
@@ -37332,22 +38230,17 @@ static void DbFingersApply(void* mats, int anim, float frame)
     int written = 0;
     for (int i = 0; i < kSubtreePinCount; ++i) {
         const bool palm1 = i == s_palm1;
-        if ((s_f[i] < 0 && !palm1) || !g_pinHave[i] || g_pinSuppressed[i]) { continue; }
-        const int pe = g_pinElem[i];
-        if (pe < 0) { continue; }
+        if (s_f[i] < 0 && !palm1) { continue; }
+        float A[12];
+        int pe = -1, tj = -1;
+        if (!RlPinBegin(i, rh, A, &pe, &tj)) { continue; }   // F5b stage 3: the right twin while the right hand reloads
         float r9[9], out[12];
         const float* ra = palm1 ? af.palm1 : af.fingers[s_f[i]].pose;
         const float* rb = palm1 ? af2.palm1 : af2.fingers[s_f[i]].pose;
         if (ft > 0.0f) { reload::LerpRot9(ra, rb, ft, r9); }
         else { for (int k = 0; k < 9; ++k) { r9[k] = ra[k]; } }
-        twohand::FingerBlend(g_pinAuthored[i], r9, 1.0f, out);
-        __try {
-            float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(pe) * kBoneStride);
-            for (int k = 0; k < 12; ++k) { m[k] = out[k]; }
-            ++written;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            InterlockedIncrement64(&g_pinRefused);
-        }
+        twohand::FingerBlend(A, r9, 1.0f, out);
+        RlPinWrite(mats, pe, tj, out, &written);
     }
     ReloadNoteDbFingerPass(written);   // the consumer's own count (the [DBARREL] SHELL IN / 5 s lines)
 }
@@ -37355,12 +38248,13 @@ static void DbFingersApply(void* mats, int anim, float frame)
 void ReloadFingersApply(void* mats)
 {
     if (!mats) { return; }
+    const bool rh = ReloadHandRight();   // F5b stage 3: every writer below writes the RIGHT hand's twin pins. COST: one load (no left gun)
     // 2026-11-07 THE DOUBLE-BARREL: its grips / pull-out / load own the left fingers while published; none = one bool test + one load.
     {
         int da = 0;
         float df = 1.0f;
         if (ReloadDbAnim(&da, &df)) {
-            DbFingersApply(mats, da, df);
+            DbFingersApply(mats, da, df, rh);
             return;
         }
     }
@@ -37370,7 +38264,7 @@ void ReloadFingersApply(void* mats)
         int pc = 0;
         float pf = 1.0f;
         if (ReloadPumpAnim(&pc, &pf)) {
-            PumpFingersApply(mats, pc, pf);
+            PumpFingersApply(mats, pc, pf, rh);
             return;
         }
     }
@@ -37400,16 +38294,16 @@ void ReloadFingersApply(void* mats)
     if (ri < 0 || ri >= kRlfRows || !g_rlfChecked[ri] || g_rlfRefused[ri]) { return; }   // unchecked / refused: authored pins stay
     int written = 0;
     for (int i = 0; i < kSubtreePinCount; ++i) {
-        if (g_rlfFinger[ri][i] < 0 || !g_pinHave[i] || g_pinSuppressed[i]) { continue; }
-        const int pe = g_pinElem[i];
-        if (pe < 0) { continue; }
+        if (g_rlfFinger[ri][i] < 0) { continue; }
+        float A[12];
+        int pe = -1, tj = -1;
+        if (!RlPinBegin(i, rh, A, &pe, &tj)) { continue; }   // F5b stage 3: the right twin while the right hand reloads
         // R = authored * Rodrigues(axis, angle * t)
         const float th = g_rlfAng[ri][i] * t, c = cosf(th), s = sinf(th), k1 = 1.0f - c;
         const float x = g_rlfAxis[ri][i][0], y = g_rlfAxis[ri][i][1], z = g_rlfAxis[ri][i][2];
         const float q[9] = { c + x * x * k1,     x * y * k1 - z * s, x * z * k1 + y * s,
                              y * x * k1 + z * s, c + y * y * k1,     y * z * k1 - x * s,
                              z * x * k1 - y * s, z * y * k1 + x * s, c + z * z * k1 };
-        const float* A = g_pinAuthored[i];
         float out[12];
         for (int r = 0; r < 3; ++r) {
             for (int cc = 0; cc < 3; ++cc) {
@@ -37417,13 +38311,7 @@ void ReloadFingersApply(void* mats)
             }
             out[r * 4 + 3] = A[r * 4 + 3];
         }
-        __try {
-            float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(pe) * kBoneStride);
-            for (int k = 0; k < 12; ++k) { m[k] = out[k]; }
-            ++written;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            InterlockedIncrement64(&g_pinRefused);
-        }
+        RlPinWrite(mats, pe, tj, out, &written);
     }
     ReloadNoteFingerPass(written);   // the consumer's own count, read by the [RELOAD] STATE line
 }
@@ -37507,7 +38395,8 @@ void MeleeFingersApply(void* mats)
     if (!mats || !RigSubtreeRest || !RigSubtreeFingers) { return; }
     const LONG pose = g_mfPose;
     const uintptr_t mfItem = g_mfItem;
-    if (pose < 0 || pose >= kMeleePoseCount || !mfItem || g_lastItem[0] != mfItem || g_mfLive) { return; }
+    // (+ step 2 W3, trace 20261211_1530: not while the weapon is drawn in the LEFT hand - the right hand is empty then)
+    if (pose < 0 || pose >= kMeleePoseCount || !mfItem || g_lastItem[0] != mfItem || g_mfLive || WeaponHandLeft()) { return; }
     static int   s_row[kSubtreePinCount];
     static float s_axis[kMeleePoseCount][kSubtreePinCount][3];
     static float s_ang[kMeleePoseCount][kSubtreePinCount];
@@ -37762,20 +38651,33 @@ void HandFreezeApply(void* mats)
 // COST: no posed throwable = three bool tests + two volatile loads; held = 17 x (a 3x3 multiply + a 12-float copy) per pass.
 // rest^T x pin precomputed once per row.
 volatile LONG64 g_tpFingerPasses = 0;
-void ThrowableFingersApply(void* mats)
+volatile LONG64 g_tpFingerPassesL = 0;   // fix round 2 (trace 20261213_1904): passes that WROTE the LEFT hand with a throwable pose (INV-10)
+// left-handed mode fix round 2 (trace 20261213_1904): ONE pass for both sides. Right (left=false, the call at the throwable slot of the
+// finger pass): as before, but not while hand 0's item is drawn LEFT. Left (ThrowableFingersApplyLeft, after GunWieldFingersApply): while
+// a THROWABLE is wielded left, the right pose computed exactly as for the right hand, mirrored with wm::Finger(j, ...) into the LEFT pin
+// (kThrowPinName's order = kWmPin's: hand1, finger01, 01extra, 02, 03, 11-13, 21-23, 31-33, 41-43). COST left: + 17 x two 3x4 composes.
+static void ThrowableFingersPass(void* mats, bool left)
 {
     if (!mats || !ThrowableHandEnable || !RigSubtreeRest || !RigSubtreeFingers) { return; }
+    if (left ? !WeaponHandLeftThrowable() : WeaponHandLeft()) { return; }
     const LONG row = g_tpRow;
     const uintptr_t tpItem = g_tpItem;
     if (row < 0 || row >= kThrowPoseCount || !tpItem || g_lastItem[0] != tpItem) { return; }
     static int   s_pin[kThrowPinCount];
+    static int   s_pinL[kThrowPinCount];   // the LEFT twin of each pin (by name, "l_" + the right name's tail); -1 = none
     static float s_d[kThrowPoseCount][kThrowPinCount][9];
-    static volatile LONG s_init = 0, s_checked = 0, s_refused = 0, s_said = 0;
+    static volatile LONG s_init = 0, s_checked = 0, s_refused = 0, s_said = 0, s_saidL = 0;
     if (!s_init) {
         for (int j = 0; j < kThrowPinCount; ++j) {
             s_pin[j] = -1;
+            s_pinL[j] = -1;
             for (int i = 0; i < kSubtreePinCount; ++i) {
                 if (kSubtreePins[i].side == 0 && std::strcmp(kSubtreePins[i].name, kThrowPinName[j]) == 0) { s_pin[j] = i; break; }
+            }
+            char lname[40];
+            _snprintf_s(lname, sizeof(lname), _TRUNCATE, "l%s", kThrowPinName[j] + 1);
+            for (int i = 0; i < kSubtreePinCount; ++i) {
+                if (kSubtreePins[i].side == 1 && std::strcmp(kSubtreePins[i].name, lname) == 0) { s_pinL[j] = i; break; }
             }
             const float* a = kThrowPinRest[j];
             for (int r = 0; r < kThrowPoseCount; ++r) {
@@ -37830,15 +38732,38 @@ void ThrowableFingersApply(void* mats)
             }
             out[r * 4 + 3] = P.pinT[j][r];
         }
+        int we = pe;
+        if (left) {
+            // the right pose -> its LEFT twin's local (wm::Finger: inv(C_parent) x right local x C_pin)
+            const int il = s_pinL[j];
+            we = il >= 0 ? g_pinElem[il] : -1;
+            if (we < 0) { continue; }
+            float outL[12];
+            wm::Finger(j, out, outL);
+            for (int k = 0; k < 12; ++k) { out[k] = outL[k]; }
+        }
         __try {
-            float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(pe) * kBoneStride);
+            float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(we) * kBoneStride);
             for (int k = 0; k < 12; ++k) { m[k] = out[k]; }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             InterlockedIncrement64(&g_pinRefused);
         }
     }
-    InterlockedIncrement64(&g_tpFingerPasses);
+    if (left) {
+        InterlockedIncrement64(&g_tpFingerPassesL);
+        if (InterlockedCompareExchange(&s_saidL, 1, 0) == 0) {
+            int haveL = 0;
+            for (int j = 0; j < kThrowPinCount; ++j) { if (s_pinL[j] >= 0 && g_pinElem[s_pinL[j]] >= 0) { ++haveL; } }
+            // [PROBE: DOMHAND] gate=dominant_hand,throwable_hand_enable,rig_subtree_fingers  site=HEADSET  log-only=no
+            LOG("boneblend: [DOMHAND] LEFT THROWABLE FINGERS: FIRST pass - row '%s' mirrored onto %d of %d left pins%s", P.mesh, haveL,
+                kThrowPinCount, haveL < kThrowPinCount ? " *** some left pins missing - those stay with the earlier writers ***" : "");
+        }
+    } else {
+        InterlockedIncrement64(&g_tpFingerPasses);
+    }
 }
+void ThrowableFingersApply(void* mats) { ThrowableFingersPass(mats, false); }
+void ThrowableFingersApplyLeft(void* mats) { ThrowableFingersPass(mats, true); }
 
 // [LOADBEARING: buggy hand poses] (buggy_hand_steer) BUGGY HAND POSES (Jay 2026-11-10: the game's own poses - "Both are already fine").
 // buggy_poses.inc (tools/buggy_hand_poses.py, controls C1-C3 + a negative control): m_fpp_unarmed_buggy_driver_180 frame 5 (the wheel
@@ -37879,7 +38804,7 @@ void BuggyFingersApply(void* mats)
         InterlockedExchange(&s_init, 1);
     }
     for (int sd = 0; sd < 2; ++sd) {
-        if (sd == 1 && ReloadLockOn()) { continue; }
+        if (((sd == 1) != ReloadHandRight()) && ReloadLockOn()) { continue; }   // F5b stage 3: the hand that reloads
         float pp[3], pr[9];
         int pinMode = kPinKey;
         if (!BuggyHandPin(sd, pp, pr, &pinMode)) { continue; }
@@ -37991,9 +38916,17 @@ void FingerTrackApply(void* mats)
         // 0 writing, 1 holds an item, 2 pins not latched yet, 3 REFUSED, 4 fully open / inputs not live, 5 another writer owns it
         LONG reason = 0;
         ft::Weights w{ 0.0f, 0.0f, 0.0f };
-        const bool live = GetControllerFingerWeights(hand, &w);
+        bool live = GetControllerFingerWeights(hand, &w);
+        // trace 20261209_1605 (Jay: "Gripping it also should override finger tracking, so the fingers use the pose"): a hand holding a
+        // lever / safe-zone handle takes Jay's CLOSED shape at full weight (kFtClosed - the hands his placement scenes were built from),
+        // whatever the touches, a held (hidden) weapon, a released pin or another owner - the lid-item grip's rule (LidFingersApply writes
+        // released pins too). Only the element / authored-latch checks still apply. COST: a bool + a volatile load per side per pass.
+        const bool swHold = SwitchHandHolding(s);
+        if (swHold) { w = ft::Weights{ 1.0f, 1.0f, 1.0f }; live = true; }
         // The fists are a held item the game draws, but their fingers are ours (trace 20261202_1610): tracked as an empty hand.
-        if (g_lastItem[s] != 0 && !g_heldFists[s]) {
+        // A switch hold skips only this item test - the latch / refusal checks below still gate its write.
+        // step 2 W3 (trace 20261211_1530): the right hand is empty while hand 0's weapon is drawn in the left - tracked. One load.
+        if (!swHold && g_lastItem[s] != 0 && !g_heldFists[s] && !(s == 0 && WeaponHandLeft())) {
             reason = 1;
         } else if (!s_checked[s]) {
             // once per side, when every pin's authored latch exists: is the table's rest the pin's?
@@ -38028,10 +38961,13 @@ void FingerTrackApply(void* mats)
         if (reason == 0) {
             for (int j = 0; j < kFtPinCount; ++j) {
                 const int i = s_pin[s][j];
-                if (i < 0 || g_pinSuppressed[i] || g_pinElem[i] < 0) { reason = 2; break; }
+                if (i < 0 || (g_pinSuppressed[i] && !swHold) || g_pinElem[i] < 0) { reason = 2; break; }
             }
         }
         if (reason == 0 && (!live || (w.index <= 0.0f && w.thumb <= 0.0f && w.lower <= 0.0f))) { reason = 4; }
+        if (reason == 0 && swHold) {
+            reason = 6;   // a switch handle in the hand: Jay's CLOSED shape, over every owner (written below)
+        }
         if (reason == 0) {
             // Another feature owns this hand's fingers: asked of each OWNER's own published state (RUN FT1: a per-pass "did an earlier
             // writer change the pins" compare flipped on ~105k passes - the pass runs ~15k / s on rotating threads - and let the tracked
@@ -38045,14 +38981,18 @@ void FingerTrackApply(void* mats)
             float tt = 0.0f, bp[3], bc[9];
             int ri = 0, bm = 0, pc = 0, da = 0;
             float pf = 0.0f, df = 0.0f;
+            // the two-hand grip owns the SUPPORT hand's fingers: the left, or the right for a gun wielded LEFT (trace 20261212_1030)
+            const bool thHere = s == TwoHandSupportArm() && (TwoHandGripping() || TwoHandLeftFingerT(&tt));
+            // F5b stage 3 (trace 20261212_1500): the reload owns the hand that reloads - the RIGHT one for a gun wielded LEFT.
+            const bool rlHere = (s == 1) != ReloadHandRight();
+            const bool rlBusy = rlHere && (ReloadLockOn() || ReloadFingerPose(&tt, &ri) || ReloadWithholdsR2() || ReloadPumpAnim(&pc, &pf) ||
+                                           ReloadDbAnim(&da, &df) || ReloadXbowHandFree());
             if (s == 1) {
-                if (TwoHandGripping() || TwoHandLeftFingerT(&tt) || ReloadLockOn() || ReloadFingerPose(&tt, &ri) ||
-                    ReloadWithholdsR2() || ReloadPumpAnim(&pc, &pf) || ReloadDbAnim(&da, &df) || ReloadXbowHandFree() ||
-                    BuggyHandPin(1, bp, bc, &bm)) {
+                if (thHere || rlBusy || BuggyHandPin(1, bp, bc, &bm)) {
                     reason = 5;
                 }
             } else {
-                if (BowDrawFingerT(&tt) || BowNockFingerT(&tt) || BuggyHandPin(0, bp, bc, &bm)) { reason = 5; }
+                if (thHere || rlBusy || BowDrawFingerT(&tt) || BowNockFingerT(&tt) || BuggyHandPin(0, bp, bc, &bm)) { reason = 5; }
             }
         }
         const LONG was = InterlockedExchange(&g_ftReason[s], reason);
@@ -38065,16 +39005,17 @@ void FingerTrackApply(void* mats)
         if (was != reason && (was < 0 || nowMs - lastMs >= 250) &&
             InterlockedCompareExchange64(&s_lastLogMs[s], nowMs, lastMs) == lastMs) {
             const LONG nChanges = InterlockedExchange(&s_changes[s], 0);
-            static const char* const kWhy[6] = { "WRITING (the hand follows the controller)", "the hand HOLDS an item - its own grip owns it",
+            static const char* const kWhy[7] = { "WRITING (the hand follows the controller)", "the hand HOLDS an item - its own grip owns it",
                                                  "waiting for the finger pins' authored latch", "REFUSED (see the CHECKED / REFUSED line)",
                                                  "fully OPEN (or the touches are not live) - the authored pin stands",
-                                                 "another feature (two-hand / a manual reload in progress / bow / buggy) holds this hand's fingers" };
+                                                 "another feature (two-hand / a manual reload in progress / bow / buggy) holds this hand's fingers",
+                                                 "a switch handle in the hand - WRITING Jay's CLOSED shape (trace 20261209_1605)" };
             // [PROBE: FINGERTRACK] gate=finger_track  site=HEADSET  log-only=yes
             LOG("boneblend: [FINGERTRACK] %s %s%s | weights index %.2f thumb %.2f lower %.2f, touches %s | %ld state change(s) since the "
                 "last line", s ? "LEFT" : "RIGHT", was < 0 ? "FIRST SAMPLE: " : "", kWhy[reason], w.index, w.thumb, w.lower,
                 live ? "live" : "NOT live", static_cast<long>(nChanges));
         }
-        if (reason != 0) { continue; }
+        if (reason != 0 && reason != 6) { continue; }   // 6 = the switch hold writes the CLOSED shape
         for (int j = 0; j < kFtPinCount; ++j) {
             const int i = s_pin[s][j];
             const int pe = g_pinElem[i];
@@ -38196,6 +39137,115 @@ void LidFingersApply(void* mats)
         InterlockedIncrement64(&g_lidFingerPasses[s]);
     next_side:;
     }
+}
+
+// F5b stage 1 (trace 20261211_1900; Jay "A" - a fixed grip, the lid rows' route): THE LEFT-WIELDED GUN's LEFT FINGERS. While
+// WeaponHandLeftGun() and the armed gun has a family (g_gunWieldFam, ItemCtlPlace's once-per-item lookup), the LEFT hand's 17 pins
+// (hand1 + 16 fingers, kLidPinName[1] order) = authored x (rest^T x kGunFamPin), translation kGunFamPinT - LidFingersApply's rule and
+// its rest (kLidPinRest[1], via LidHandPoseData). Refuses the side by name once if that rest is not the authored latch (> 0.02); nothing
+// before every pin's authored latch exists (INV-646). First written pass logged; later ones counted (g_gunWieldFingerPasses).
+// COST: no left gun = one bool test + two loads; left gun = 17 x (a 3x3 multiply + a 3x3x3 multiply + a 12-float copy) per pass.
+volatile LONG64 g_gunWieldFingerPasses = 0;   // passes that WROTE the left hand (INV-10)
+void GunWieldFingersApply(void* mats)
+{
+    if (!mats || !RigSubtreeRest || !RigSubtreeFingers || !WeaponHandLeftGun()) { return; }
+    const LONG fam = g_gunWieldFam;
+    if (fam < 0 || fam >= kGunFamCount) { return; }   // no family: named once at the lookup; the left fingers stay tracked
+    static int s_pin[17];
+    static volatile LONG s_init = 0, s_claim = 0, s_checked = 0, s_refused = 0;
+    static volatile LONG s_saidFam = -1;
+    const float (*pin)[9] = nullptr;
+    const float (*pinT)[3] = nullptr;
+    const float (*rest)[9] = nullptr;
+    const char* const* names = nullptr;
+    const char* mesh = nullptr;
+    if (LidHandPinCount() != 17 || !LidHandPoseData(0, 1, &pin, &pinT, &rest, &names, &mesh)) { return; }   // the LEFT rest + names
+    if (!s_init) {
+        if (InterlockedCompareExchange(&s_claim, 1, 0) != 0) { return; }   // another pass thread is resolving the pins
+        for (int j = 0; j < 17; ++j) {
+            s_pin[j] = -1;
+            for (int i = 0; i < kSubtreePinCount; ++i) {
+                if (kSubtreePins[i].side == 1 && std::strcmp(kSubtreePins[i].name, names[j]) == 0) { s_pin[j] = i; break; }
+            }
+        }
+        MemoryBarrier();
+        InterlockedExchange(&s_init, 1);
+    }
+    if (!s_checked) {
+        int missing = 0, worstPin = -1;
+        float worst = 0.0f;
+        for (int j = 0; j < 17; ++j) {
+            const int i = s_pin[j];
+            if (i < 0) { ++missing; continue; }
+            bool latched = false;
+            for (int k = 0; k < 12; ++k) { if (g_pinAuthored[i][k] != 0.0f) { latched = true; break; } }
+            if (!latched) { return; }   // not latched yet - nothing written, nothing claimed
+            for (int k = 0; k < 9; ++k) {
+                const float dd = std::fabs(g_pinAuthored[i][(k / 3) * 4 + (k % 3)] - rest[j][k]);
+                if (dd > worst) { worst = dd; worstPin = j; }
+            }
+        }
+        InterlockedExchange(&s_refused, (missing || worst > 0.02f) ? 1 : 0);
+        InterlockedExchange(&s_checked, 1);
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("boneblend: [GRIPTHROW] LEFT GUN FINGERS %s - %d of 17 pins matched by name (%d missing); largest difference between the "
+            "table's rest and the authored pin %.5f (%s) [refused above 0.02].",
+            s_refused ? "*** REFUSED: the gun family's left grip is NOT applied, the left fingers stay tracked ***"
+                      : "CHECKED: the gun family's left grip applies", 17 - missing, missing, worst, worstPin >= 0 ? names[worstPin] : "none");
+    }
+    if (s_refused) { return; }
+    if (InterlockedExchange(&s_saidFam, fam) != fam) {
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("boneblend: [GRIPTHROW] LEFT GUN FINGERS: FIRST pass for family %ld '%s' - the left hand's 17 pins in the family's ready hold "
+            "mirrored (passes before it, any family: %lld)", static_cast<long>(fam), kGunFamName[fam],
+            static_cast<long long>(g_gunWieldFingerPasses));
+    }
+    // A revolver's per-shot hand (trace 20261213_1610; Jay: "an animation per shot of the recoil & cocking the hammer back with the right
+    // thumb"): while its Shot clip runs, each pin's target is the clip's, eased from / to the ready hold. One age for all 17 pins.
+    float shotAge = -1.0f;
+    const int shot = dlvr::gunshot::ShotOfFam(static_cast<int>(fam));
+    if (shot >= 0) {
+        const LONG64 sq = InterlockedCompareExchange64(&g_gunShotQpc, 0, 0);
+        const double msTick = AbMsPerTick();
+        if (sq != 0 && msTick > 0.0) {
+            LARGE_INTEGER nowQ;
+            QueryPerformanceCounter(&nowQ);
+            shotAge = static_cast<float>(static_cast<double>(nowQ.QuadPart - sq) * msTick * 0.001);
+            float r9[9], t3[3];
+            if (dlvr::gunshot::Pin(shot, 0, shotAge, kGunFamPin[fam][0], kGunFamPinT[fam][0], r9, t3)) { InterlockedIncrement64(&g_gunShotPasses); }
+            else { shotAge = -1.0f; }   // the clip is over: the ready hold
+        }
+    }
+    for (int j = 0; j < 17; ++j) {
+        const int i = s_pin[j];
+        if (i < 0) { continue; }
+        const int pe = g_pinElem[i];
+        if (pe < 0) { continue; }
+        const float* A = g_pinAuthored[i];
+        if (A[0] == 0.0f && A[1] == 0.0f && A[2] == 0.0f) { continue; }   // a dropped authored pose is never written
+        float shotR[9], shotT[3];
+        const bool shotPin = shotAge >= 0.0f && dlvr::gunshot::Pin(shot, j, shotAge, kGunFamPin[fam][j], kGunFamPinT[fam][j], shotR, shotT);
+        const float* G = shotPin ? shotR : kGunFamPin[fam][j];
+        const float* GT = shotPin ? shotT : kGunFamPinT[fam][j];
+        float q[9];   // rest^T x pin
+        for (int y = 0; y < 3; ++y) {
+            for (int x = 0; x < 3; ++x) { q[3 * y + x] = rest[j][y] * G[x] + rest[j][3 + y] * G[3 + x] + rest[j][6 + y] * G[6 + x]; }
+        }
+        float out[12];
+        for (int r = 0; r < 3; ++r) {
+            for (int cc = 0; cc < 3; ++cc) {
+                out[r * 4 + cc] = A[r * 4 + 0] * q[cc] + A[r * 4 + 1] * q[3 + cc] + A[r * 4 + 2] * q[6 + cc];
+            }
+            out[r * 4 + 3] = GT[r];
+        }
+        __try {
+            float* m = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(mats) + static_cast<uintptr_t>(pe) * kBoneStride);
+            for (int k = 0; k < 12; ++k) { m[k] = out[k]; }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            InterlockedIncrement64(&g_pinRefused);
+        }
+    }
+    InterlockedIncrement64(&g_gunWieldFingerPasses);
 }
 
 // The 1 Hz [FINGERTRACK] summary's view of the writer (controllers.cpp logs it - it owns the inputs). side 0 right, 1 left.
@@ -39106,6 +40156,35 @@ uintptr_t BonesAnimPlayerVis()
     return static_cast<uintptr_t>(g_baThis);
 }
 
+// The left carry for weaponfx (trace 20261213_1400; written by LeftGunCullTick beside g_lhcVis). Game thread.
+bool LeftCarryRide(uintptr_t item, uintptr_t* body, int* elem)
+{
+    if (item == 0 || item != g_lcItem || g_lcBody == 0 || g_lcElem < 0) { return false; }
+    if (body) { *body = g_lcBody; }
+    if (elem) { *elem = g_lcElem; }
+    return true;
+}
+
+// The placed-Holder stash's reader (trace 20261213_1300; the writer PlacedHolderStash is beside g_lhcVis). Seqlock, retried 3 times.
+bool ItemPlacedHolderRead(const void* model, float out12[12], long long* qpc)
+{
+    for (int tries = 0; tries < 3; ++tries) {
+        const LONG s1 = InterlockedCompareExchange(&g_phSeq, 0, 0);
+        if (s1 & 1) { continue; }
+        const uintptr_t it = g_phItem;
+        float w[12];
+        for (int i = 0; i < 12; ++i) { w[i] = g_phW[i]; }
+        const long long t = g_phQpc;
+        MemoryBarrier();
+        if (InterlockedCompareExchange(&g_phSeq, 0, 0) != s1) { continue; }
+        if (it == 0 || it != reinterpret_cast<uintptr_t>(model)) { return false; }
+        for (int i = 0; i < 12; ++i) { out12[i] = w[i]; }
+        if (qpc) { *qpc = t; }
+        return true;
+    }
+    return false;
+}
+
 void BonesAnimStamp(int ev)
 {
     if (!g_baTrue) { return; }
@@ -39153,10 +40232,77 @@ void SpinePitchInstall()
     if (!committed) { g_baTrueSpinePitch = nullptr; }
 }
 
+// ---- the left wield's hand-correction skip: gamedll C81190 on its OWN install + commit (trace 20261213_1300) ----
+// CorrectHandPosition(vis, hand) - INV-295 / ENGINE_ARCHITECTURE (the 2026-12-13 static sweep + RUN LR9): hand 1 moves the LEFT upper arm so
+// L_HandHolder lands on the RIGHT slot item's "HolderL". In a left gun wield that item is the gun drawn in the left hand, and the call drags
+// l_handholder - the gun's carried object, the engine's cull box - onto the right hand (RUN LR8 0.000 m). Skipped ONLY for (the vis
+// LeftGunCullTick publishes, hand 1); everything else passes. anim_skip_hand_correction=1 = BonesAnimInstall owns this address (it skips both
+// hands for the player) and this does not install.
+// [LOADBEARING: left hand correction skip] (weapon_throw_grip) without it a gun wielded left blinks out whenever the right hand leaves the view.
+// COST: per call one load + two compares + one interlocked increment (the game calls it twice per update for the player).
+BaHandCorrFn g_lhcTrue = nullptr;
+volatile LONG g_lhcSaid = 0, g_lhcInstallDone = 0;
+
+void __fastcall LhcHook(__int64 a1, int hand)
+{
+    const LONG64 vis = g_lhcVis;
+    if (hand == 1 && vis != 0 && a1 == vis) {
+        InterlockedIncrement64(&g_lhcSkips);
+        if (!InterlockedExchange(&g_lhcSaid, 1)) {
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("boneblend: [GRIPTHROW] LEFT HAND CORRECTION SKIPPED FIRST - a gun wielded left: gamedll C81190 (CorrectHandPosition) not "
+                "called for the player vis %p, hand 1 - l_handholder stays on the left hand (RUN LR9). Hand 0 and every other call pass.",
+                reinterpret_cast<void*>(a1));
+        }
+        return;
+    }
+    InterlockedIncrement64(&g_lhcPasses);
+    g_lhcTrue(a1, hand);
+}
+
+void LeftHandCorrInstall()
+{
+    if (g_lhcInstallDone) { return; }
+    if (!WeaponThrowGrip || AnimSkipHandCorrection) {
+        InterlockedExchange(&g_lhcInstallDone, 1);
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("boneblend: [GRIPTHROW] LEFT HAND CORRECTION SKIP NOT INSTALLED - %s",
+            !WeaponThrowGrip ? "weapon_throw_grip=0 at launch: there is no left wield this launch. That is a SETTING, not a result."
+                             : "anim_skip_hand_correction=1: BonesAnimInstall's detour on C81190 skips both hands for the player already "
+                               "(the [BONESANIM] HAND CORRECTION lines).");
+        return;
+    }
+    HMODULE gd = GetModuleHandleA("gamedll_x64_rwdi.dll");
+    if (!gd) { return; }   // retried on the next poll (the bones-anim WAITING line names it)
+    InterlockedExchange(&g_lhcInstallDone, 1);
+    // bw22 (re_analysis/bw22_prologue_c81190.txt): the same 17 bytes BonesAnimInstall's kBaH checks.
+    static const unsigned char kLhc[] = { 0x40,0x55,0x56,0x41,0x57,0x48,0x8D,0x6C,0x24,0xC0,0x48,0x81,0xEC,0x40,0x01,0x00,0x00 };
+    PreparedDetour prep[1] = {};
+    BaHandCorrFn tru = nullptr;
+    bool committed = false;
+    int  attempts  = 0;
+    if (InstallDetour(reinterpret_cast<uintptr_t>(gd) + 0xC81190, kLhc, sizeof(kLhc), reinterpret_cast<void*>(&LhcHook),
+                      reinterpret_cast<void**>(&tru), "C81190 left hand correction", &prep[0])) {
+        g_lhcTrue = tru;   // before the commit: the hook calls it the moment it is live
+        for (; attempts < 20 && !committed; ++attempts) {
+            committed = CommitDetours(prep, 1);
+            if (!committed) { Sleep(2); }
+        }
+    }
+    if (committed) { InterlockedExchange(&g_lhcArmed, 1); }
+    // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+    LOG("boneblend: [GRIPTHROW] LEFT HAND CORRECTION SKIP %s - detour on gamedll C81190 %s after %d attempt(s)%s",
+        committed ? "ARMED" : "*** NOT ARMED ***", committed ? "committed" : (prep[0].ready ? "commit FAILED" : "REFUSED (prologue)"),
+        attempts, committed ? " | skips hand 1 for the player only while a gun is wielded left"
+                            : " - a gun wielded left will blink when the right hand leaves the view (l_handholder pulled onto it)");
+    if (!committed) { g_lhcTrue = nullptr; }
+}
+
 // Poll thread (ovr2xr.cpp, beside BodyWritersInstall). One-shot once gamedll is mapped.
 void BonesAnimInstall()
 {
     SpinePitchInstall();   // its own one-shot - before the bones-anim gate below, which does not list comfort_body_follows_head
+    LeftHandCorrInstall(); // its own one-shot (trace 20261213_1300) - weapon_throw_grip, not a bones-anim setting
     if (g_baInstallDone) { return; }
     // diag_view_pos needs only the latch (the [VIEWPOS] STAB column reads the head stabiliser through the player's
     // PlayerFppVis): with every anim_* setting and diag_bones_anim off, BaHook latches `this` and calls the original.
@@ -41599,7 +42745,8 @@ uintptr_t HeldItemInventoryItem(uintptr_t model)
 bool SwingArmRead(float shoulder[3], float* dAsked, float* dAchieved, float* dMax)
 {
     MeleeGripSnapshot s;
-    if (!MeleeGripRead(kGripSideR, &s) || !s.haveArm) { return false; }
+    // step 2 W4 (trace 20261211_1530): the weapon hand's arm (the left while left-wielded). One load.
+    if (!MeleeGripRead(WeaponHandLeft() ? kGripSideL : kGripSideR, &s) || !s.haveArm) { return false; }
     for (int i = 0; i < 3; ++i) { shoulder[i] = s.shoulder[i]; }
     *dAsked = s.dAsked;
     *dAchieved = s.dAchieved;
@@ -41610,7 +42757,8 @@ bool SwingArmRead(float shoulder[3], float* dAsked, float* dAchieved, float* dMa
 bool SwingGripRead(float pos[3], float cWorld[9], long long* qpcOut)
 {
     MeleeGripSnapshot s;
-    if (!MeleeGripRead(kGripSideR, &s)) { return false; }
+    // step 2 W4 (trace 20261211_1530): mode 2's world sweep rides the weapon hand's grip (the left while left-wielded). One load.
+    if (!MeleeGripRead(WeaponHandLeft() ? kGripSideL : kGripSideR, &s)) { return false; }
     for (int i = 0; i < 3; ++i) { pos[i] = s.pos[i]; }
     for (int i = 0; i < 9; ++i) { cWorld[i] = s.cWorld[i]; }
     if (qpcOut) { *qpcOut = s.qpc; }
@@ -41647,6 +42795,17 @@ bool RigArmAnchorRead(int side, float elbow[3], float fore[9], float wrist[3], f
         return true;
     }
     return false;
+}
+
+// [LOADBEARING: left gun shot hand] (weapon_throw_grip) a shot of the LOCAL player (aimhook's BulletInitHook, after its co-op test): stamps the
+// time GunWieldFingersApply plays a left-wielded revolver's Shot clip from (trace 20261213_1610). A new shot restarts it. COST: no left gun =
+// one interlocked read per shot.
+void GunWieldNoteShot()
+{
+    if (!WeaponHandLeftGun()) { return; }
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    InterlockedExchange64(&g_gunShotQpc, q.QuadPart);
 }
 
 // The DRAWN hand's grip socket in game world (trace 20261120_2000): basis = the solve's drawn hand basis, position = the achieved wrist
@@ -45438,13 +46597,19 @@ void Tick(uintptr_t model)
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (changed) {
-        g_lastWhy[0] = 0;   // a new table always says its line
+        // 1.2 (trace 20261213_2130; Jay "As listed + WRISTARM"): the FIRST table says its line and its ranges; a later rebuild (each held-item
+        // change) is silent unless its reason text changes (Say's own rule - a REFUSED after a BUILT still prints).
+        static bool s_tableSaid = false;
+        if (!s_tableSaid) { g_lastWhy[0] = 0; }
         Say(why, n, bindOk, elemFor);
-        for (int i = 0; i < n; ++i) {
-            // [PROBE: WRISTARM] gate=ui_wrist_hud (read at launch) + the rig's captured model  site=HEADSET  log-only=no
-            LOG("[WRISTARM]   range %d: index count %u start %u base %u | slots L %d %d %d %d R %d %d %d %d | held item R %d L %d", i,
-                tab[i][0], tab[i][1], tab[i][2], slot[i][0], slot[i][1], slot[i][2], slot[i][3], slot[i][4], slot[i][5], slot[i][6],
-                slot[i][7], slot[i][8], slot[i][9]);
+        if (!s_tableSaid) {
+            s_tableSaid = true;
+            for (int i = 0; i < n; ++i) {
+                // [PROBE: WRISTARM] gate=ui_wrist_hud (read at launch) + the rig's captured model  site=HEADSET  log-only=no
+                LOG("[WRISTARM]   range %d: index count %u start %u base %u | slots L %d %d %d %d R %d %d %d %d | held item R %d L %d", i,
+                    tab[i][0], tab[i][1], tab[i][2], slot[i][0], slot[i][1], slot[i][2], slot[i][3], slot[i][4], slot[i][5], slot[i][6],
+                    slot[i][7], slot[i][8], slot[i][9]);
+            }
         }
     } else {
         Say(why, n, bindOk, elemFor);
@@ -46164,8 +47329,10 @@ void BoneBlendTick()
             InterlockedIncrement64(&g_pfPadSkips);
             CoopPoseCaptureLocal();   // coop_pose sender: keep sending the frozen pose (trace 20261113_2015) - OFF = one bool test
         } else {
+            const bool leftFirst = RigLeftArm && TwoHandSupportRight();   // the gun's hand first (trace 20261212_1030), as the tail solve
+            if (leftFirst) { SolveArmIk(ArmL()); }
             SolveArmIk(ArmR());
-            if (RigLeftArm) { SolveArmIk(ArmL()); }
+            if (RigLeftArm && !leftFirst) { SolveArmIk(ArmL()); }
             CoopPoseCaptureLocal();   // coop_pose sender (trace 20261113_1850) - OFF = one bool test
         }
     }

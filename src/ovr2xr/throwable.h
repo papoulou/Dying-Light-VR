@@ -61,4 +61,15 @@ bool ThrowableBusy();
 // The decision's parameters with the live settings applied (Task 4's ThrownVelocity call uses the same values).
 throwable::Params ThrowableParams();
 
+// ---- the GRIP melee throw's flight (plan 2026-12-11-weapon-throw-catch Task 5, trace 20261211_1300_gripthrow_flight) ----
+// Pad thread (meleethrow.cpp GripThrowPressPoll, on every right-grip let-go while weapon_throw_grip=1): ask ThrowablePadByte, later in
+// the same poll, to take the let-go snapshot (the hand history is pad-thread-only). Skipped there while ThrowableBusy (a throwable's
+// own snapshot is never overwritten). logIt = the press was a free one (a LET-GO SNAPSHOT line). COST: two bool writes.
+void ThrowableGripSnapshotRequest(bool logIt);
+// Game thread (meleethrow.cpp ThrowFrame) at a grip throw the game accepted: the next computing flight step of the local player's
+// thrown item (within 1.5 s) is the grip-thrown weapon - FlightHook hands it to the catch and, if the let-go snapshot is the grip's
+// and <= 300 ms old, gives it the hand's velocity. rope = the queued throw type is 19 (Van Crane). Refuses by name (one line) while
+// the flight detour is not live. COST: two volatile writes, one QPC read, one line.
+void ThrowableGripLetGo(bool rope);
+
 }  // namespace dlvr

@@ -95,6 +95,18 @@ inline const HandRow* RackRowFor(Family f, const char* meshNorm, const char* pre
     return nullptr;
 }
 
+// The RIGHT hand's handle pose on a gun wielded LEFT (F5b stage 3 build 2, trace 20261213_1530): rows keyed "<mesh>+r", the right hand stored as the virtual
+// LEFT one the reload works with (mirrored on the handle's own plane). Poses: backups/20261213_f5b3b2_poses (Jay's SMG thumb; the rifles from his Commando
+// grip). Null = none. Cost: one scan of the rack rows - once per gun change.
+inline const HandRow* RackRowRightFor(const char* meshNorm)
+{
+    if (!meshNorm || std::strchr(meshNorm, '+')) { return nullptr; }
+    char key[96];
+    const int n = std::snprintf(key, sizeof(key), "%s+r", meshNorm);
+    if (n <= 0 || n >= static_cast<int>(sizeof(key))) { return nullptr; }
+    return hands_detail::Find(kRackRows, kRackRowsCount, key);
+}
+
 // The crossbow's bolt CARRY fist (kCarryRows, key "crossbow_bolt"; Jay's blend/pose_A2_jay.json): FINGERS ONLY - its handR / handT are
 // identity / zero and lock nothing (the hand stays the controller's; the bolt rides it, XbowRow::boltCarry). Crossbow only, else null.
 // Cost: a scan of kCarryRowsCount (1) row - once per gun change.

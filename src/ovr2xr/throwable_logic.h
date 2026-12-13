@@ -399,5 +399,29 @@ inline Vec3 ThrownVelocity(Vec3 hand, float itemFullSpeed, const Params& p)
     return Vec3{ hand.x * k, hand.y * k, hand.z * k };
 }
 
+// Spec 2026-12-10-star-lock-multithrow. The angle (deg) between the hand's throw direction `dir` (any length) and the line from
+// `start` to `target`, computed in double; -1 when either is degenerate (no direction, or the target at the start).
+inline float LockAngleDeg(Vec3 start, Vec3 dir, Vec3 target)
+{
+    const double tx = static_cast<double>(target.x) - start.x, ty = static_cast<double>(target.y) - start.y,
+                 tz = static_cast<double>(target.z) - start.z;
+    const double tl = std::sqrt(tx * tx + ty * ty + tz * tz);
+    const double dl = std::sqrt(static_cast<double>(dir.x) * dir.x + static_cast<double>(dir.y) * dir.y +
+                                static_cast<double>(dir.z) * dir.z);
+    if (tl < 1e-6 || dl < 1e-6) { return -1.0f; }
+    double c = (tx * dir.x + ty * dir.y + tz * dir.z) / (tl * dl);
+    c = c > 1.0 ? 1.0 : (c < -1.0 ? -1.0 : c);
+    return static_cast<float>(std::acos(c) * 57.29577951308232);
+}
+
+// The game's target is kept when it lies within maxDeg of the hand's line; a degenerate angle (< 0) never is.
+inline bool KeepsLock(float deg, float maxDeg) { return deg >= 0.0f && deg <= maxDeg; }
+
+// The game's release takes its MULTI branch only with the multi-throw byte (player +2850) set AND a marked count (+2864) != 0.
+inline bool IsMultiRelease(int inProgress, int marked) { return inProgress != 0 && marked != 0; }
+
+// The game's lock is asked for only on a throw - a hand slower than throwable_still_speed is a drop (ThrownVelocity's rule).
+inline bool WantsLockQuery(float handSpeed, const Params& p) { return handSpeed >= p.stillSpeed; }
+
 }  // namespace throwable
 }  // namespace dlvr

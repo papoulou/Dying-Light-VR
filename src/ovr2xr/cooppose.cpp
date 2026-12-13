@@ -241,7 +241,7 @@ void CoopPoseCaptureLocal()
     ps.handState[0] = KindBits(lk);
     ps.handState[1] = KindBits(rk);
     if (TwoHandGripping()) { ps.handState[0] |= kHsTwoHand; }
-    if (ReloadLockOn()) { ps.handState[0] |= kHsReloadLock; }
+    if (ReloadLockOn()) { ps.handState[ReloadHandRight() ? 1 : 0] |= kHsReloadLock; }   // F5b stage 3: the hand that reloads
     for (int h = 0; h < 2; ++h) {
         if (!fresh[h]) { ps.handState[h] |= kHsNoData; }
         if (!s.haveRot[h]) { ps.handState[h] |= coopik::kNoRot; }   // INV-736 build: hand[3..6] is the controller's, not the bone's

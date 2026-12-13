@@ -11,9 +11,17 @@ using System.Reflection;
 using Microsoft.Win32;
 
 sealed class Deploy {
+    public static readonly Dictionary<string,string> Base12=new(){
+        ["DW/Data/dlvr_marks_PC.rpack"]="d2a17bb614bbd53ed0684dcbdb07c7966446850f0b9674c495be629b8afc3df6",
+        ["DW/Data/dlvr_objmarks_PC.rpack"]="206ca5ddc0c8312ce2ecb5437958bf1c4f5cc376bffffa0db20dc2dfdd3ac481",
+        ["DW/Data/dlvr_vismarks_PC.rpack"]="505223d0ebbe1054995a947688d0131c47ea73c73a1adc06dd47a72b1503f791",
+        ["DW/Data/optimized_DLC26_dx11.mp"]="798241f264afcd216729372c93155b7f8b465cde98abe8abea4a31ac9952bf2b",
+        ["DW/Data/optimized_DLC27_dx11.mp"]="129637b53263f1b7f3d460fb95776ca024966319afad0ff3d45703d7553d0e67",
+        ["DW/Data/optimized_DLC28_dx11.mp"]="9ef3de90464caca3f77f75e7df381c58cfdb1c22b82292053be711c5451abc74",
+    };
     public const string Native="dlvr/aa_native.txt", Method="dlvr/aa_method.txt";
     public const string Preset="dlvr/dlss_preset.txt", Core="LibOVRRT64_1.dll", Config="dlvr/ovr2xr.txt", Quality="dlvr/dlss_quality.txt";
-    public const string Stable="0d4ff76f09488e46532cc5eba34dfdc0ccee9e13f1c3e60e36df79e64ca95381";
+    public const string Stable="042f1e8abf01e07505baefa57107ae92aaf33192c870db60c87bd504c861244e";
     public readonly string root, video, store, baseline, pending;
     public Action<string> report=delegate {};
     readonly Dictionary<string,byte[]> files=new Dictionary<string,byte[]>();
@@ -148,8 +156,9 @@ sealed class Deploy {
     }
     Dictionary<string,string> Read(string path){
         string[] lines=File.ReadAllLines(path);
-        bool legacy=lines.Length==files.Count;
-        if((!legacy && lines.Length!=files.Count+1)||lines[0]!=video)throw new IOException(Lang.T("Sauvegarde incomplète ou liée à un autre dossier Documents.","The backup is incomplete or linked to another Documents folder."));
+        bool before12=lines.Length==files.Count-5 || lines.Length==files.Count-6;
+        bool legacy=lines.Length==files.Count || lines.Length==files.Count-6;
+        if((!legacy && !before12 && lines.Length!=files.Count+1)||lines[0]!=video)throw new IOException(Lang.T("Sauvegarde incomplète ou liée à un autre dossier Documents.","The backup is incomplete or linked to another Documents folder."));
         var data=new Dictionary<string,string>();
         foreach(string l in lines.Skip(1)){
             int pos=l.IndexOf(' ');
@@ -162,7 +171,7 @@ sealed class Deploy {
             }
             data.Add(k,h);
         }
-        if(legacy && data.ContainsKey(Native))throw new IOException(Lang.T("Index incomplet.","Incomplete index."));
+        if(!data.Keys.ToHashSet().SetEquals(files.Keys.Where(k=>!(legacy && k==Native) && !(before12 && Base12.ContainsKey(k)))))throw new IOException(Lang.T("Index incomplet.","Incomplete index."));
         return data;
     }
 #if TEST
@@ -194,7 +203,7 @@ sealed class Deploy {
         Closed();
         report(Lang.T("Contrôle du pack embarqué…","Checking embedded package…"));
         files.Clear();Resource(null,files);
-        if(files.Count!=Seal.Count||Hash(files[Core])!=Stable)throw new IOException(Lang.T("Profil V2.4 invalide.","Invalid V2.4 profile."));
+        if(files.Count!=Seal.Count||Hash(files[Core])!=Stable)throw new IOException(Lang.T("Profil V2.5.0 invalide.","Invalid V2.5.0 profile."));
         files.Add(Native,null);
         foreach(string k in files.Keys)CheckPath(Target(k));
         CheckPath(store);CheckPath(pending);CheckPath(baseline);
@@ -215,8 +224,8 @@ sealed class Deploy {
         var prior=File.Exists(baseline)&&!restore?Read(baseline):null;
         var old=Snapshot();
         if(!File.Exists(baseline))Save(baseline,old);
-        else if(prior!=null&&!prior.ContainsKey(Native)){
-            prior.Add(Native,old[Native]);
+        else if(prior!=null&&prior.Count!=old.Count){
+            foreach(var entry in old)prior.TryAdd(entry.Key,entry.Value);
             Save(baseline,prior);
         }
         bool nv=restore?File.Exists(initialNv):quality!=0;

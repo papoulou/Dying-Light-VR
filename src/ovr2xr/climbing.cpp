@@ -1095,6 +1095,103 @@ void ZipInstall()
         hooked?"a grip on a cable rides it; the game's own zipline mount and prompt are off while physical climbing is on":
                "no hand starts this session; ziplines stay the game's (jump / A)");
 }
+
+// ===== trace 20261210_1104 (Jay: "Yes, build the detour"): the game's falling wind loop silenced while a climbing hand holds =====
+// OUR gamedll +C8A560 (= Mac PlayerVis::UpdateFalling, ENGINE_ARCHITECTURE 11f; its one caller is the PlayerVis update +C5FD10, inside
+// the player update our tail wraps - boneblend.cpp g_trueTail, before ClimbGameTick) starts player_jump_down_wind_loop.wav 2.0 s after
+// the feet last counted as grounded (PlayerDI+4628 older than 0.5 s, then 1.5 s more). A physical hold keeps the walk "in the air" and
+// starts no game controller that excuses it (archived CLIMB summary lines: edge grab active 0, group != 23 at every sampled hold), so
+// ~2 s into a climb the loop played on until the feet landed (Jay: "I think it's 2s into climbing"). While climbing owns a hand on this
+// vis's own player, the hook runs the game's OWN "not falling" branch (+C8A560 :41-51 - the same fields, order and StopSound(handle,
+// 0.0)) in place of the function; otherwise the original runs. A let-go hands back to the game with its 1.5 s count starting over, so
+// a real fall after letting go still gets the wind (Jay's scope: "only while a hand is holding").
+constexpr uintptr_t kFallWindRva=0xC8A560;
+// push rdi (REX) | sub rsp,160h | mov rdi,rcx | mov rcx,[rcx+50h] - 16 bytes, whole instructions, none rip-relative (set-aside 97046bba)
+constexpr unsigned char kFallWindBytes[16]={0x40,0x57,0x48,0x81,0xEC,0x60,0x01,0x00,0x00,0x48,0x8B,0xF9,0x48,0x8B,0x49,0x50};
+constexpr uintptr_t kVisPlayerOff=0x50, kVisFallStarted=11276, kVisWindHandle=11280, kVisOtherHandle=11284;
+constexpr uintptr_t kPlayerMoveOff=2976, kMoveJumpTypeOff=448;   // MoveController +448 = the jump type (ENGINE_ARCHITECTURE §12 marker)
+using FallWindFn=void(__fastcall*)(uintptr_t);
+using StopSoundFn=bool(__fastcall*)(uintptr_t,int,float);   // ?StopSound@IGSObject@@QEAA_NHM@Z, the export +C8A560 calls itself
+FallWindFn g_trueFallWind=nullptr;
+StopSoundFn g_stopSound=nullptr;
+volatile LONG g_windState=0;        // 0 not tried, 1 the detour is live, -1 refused (named once)
+volatile LONG g_windSilencing=0;    // 1 while the current hold stretch is silenced (the mid-stretch line counts stretches by it)
+volatile LONG64 g_windStretches=0;
+volatile LONG g_windLines=0;        // mid-stretch lines (first 200)
+
+template<class T> bool Poke(uintptr_t at, T v)
+{
+    __try { *reinterpret_cast<T*>(at)=v; return true; }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uintptr_t HeldPlayer()
+{
+    AcquireSRWLockShared(&g_commandLock);
+    const uintptr_t p=g_command.player;
+    ReleaseSRWLockShared(&g_commandLock);
+    return p;
+}
+// [PROBE: CLIMBWIND] gate=climbing_enable  site=HEADSET  log-only=no
+// The game's not-falling branch on this vis (FallWindStop, climbing_logic.h). False = a field did not read / write - the caller then
+// runs the original as before. One line if a loop is found playing mid-stretch (the per-stretch lines cut for 1.2, trace 20261213_2130).
+bool FallWindQuiet(uintptr_t vis,uintptr_t player,unsigned owned)
+{
+    unsigned char started=0; int wind=0,other=0;
+    if (!Read(vis+kVisFallStarted,started) || !Read(vis+kVisWindHandle,wind) || !Read(vis+kVisOtherHandle,other)) return false;
+    int jumpType=4;   // unread -> 4: the second sound is left exactly as the game leaves it in a jump loop (never stopped blind)
+    uintptr_t move=0; int jt=0;
+    if (Read(player+kPlayerMoveOff,move) && move && Read(move+kMoveJumpTypeOff,jt)) jumpType=jt;
+    FallWindFields f{}; f.started=started; f.wind=wind; f.other=other;
+    const int stopped=FallWindStop(f,jumpType,[vis](int h) { g_stopSound(vis,h,0.0f); });
+    if (!Poke(vis+kVisFallStarted,f.started) || !Poke(vis+kVisWindHandle,f.wind) || !Poke(vis+kVisOtherHandle,f.other)) return false;
+    // (the per-stretch SILENCING / released line pair cut for 1.2, trace 20261213_2130; the mid-stretch anomaly line below stays)
+    if (InterlockedExchange(&g_windSilencing,1)==0) {
+        InterlockedIncrement64(&g_windStretches);
+    } else if (stopped && InterlockedIncrement(&g_windLines)<=200) {
+        LOG("[CLIMBWIND] stopped %d handle(s) mid-stretch #%lld (wind %d, second %d, jump type %d) - something else started a loop while "
+            "held (FallingToDeath +C8A800 when PlayerDI+4646 is set?)",stopped,InterlockedCompareExchange64(&g_windStretches,0,0),wind,
+            other,jumpType);
+    }
+    return true;
+}
+void FallWindStretchEnd()
+{
+    InterlockedExchange(&g_windSilencing,0);   // the stretch is over (its released line cut for 1.2, trace 20261213_2130)
+}
+// [LOADBEARING: climbing fall wind] with climbing_enable 1, this is the ONLY thing that keeps the game's falling wind loop
+//      (player_jump_down_wind_loop.wav, +C8A560) off a physical hold - ENGINE_ARCHITECTURE 11f. COST per +C8A560 call (one per
+//      player vis per update): with no climbing hand, ClimbInputOwnedMask (a bool + three interlocked loads) and the original; while a
+//      hand holds, one shared lock, a compare, four SEH reads, three SEH writes, StopSound only on a live handle.
+void __fastcall FallWindHook(uintptr_t vis)
+{
+    const unsigned owned=ClimbInputOwnedMask();
+    uintptr_t player=0, held=0;
+    if (owned && vis && Read(vis+kVisPlayerOff,player)) held=HeldPlayer();
+    if (FallWindSilenced(owned,player,held) && FallWindQuiet(vis,player,owned)) return;
+    // only no hold at all, or OUR player's own vis, ends a stretch - a co-op partner's vis tick never does
+    if (!owned || (player && player==held)) FallWindStretchEnd();
+    g_trueFallWind(vis);
+}
+// [PROBE: CLIMBWIND] gate=climbing_enable (install)  site=FLAT  log-only=no
+// Once, from the game tick beside PoleInstall / ZipInstall: the StopSound export, then the byte-verified detour (InstallDetour names a
+// prologue mismatch itself). Refused = the game's wind plays during holds as before.
+void FallWindInstall()
+{
+    if (g_windState!=0) return;
+    const HMODULE gd=GetModuleHandleA("gamedll_x64_rwdi.dll"), en=GetModuleHandleA("engine_x64_rwdi.dll");
+    if (!gd || !en) return;   // not loaded yet: tried again next tick
+    g_stopSound=reinterpret_cast<StopSoundFn>(GetProcAddress(en,"?StopSound@IGSObject@@QEAA_NHM@Z"));
+    bool hooked=false; int attempts=0;
+    if (g_stopSound)
+        hooked=InstallSingleGameDetour(reinterpret_cast<uintptr_t>(gd)+kFallWindRva,kFallWindBytes,sizeof(kFallWindBytes),
+            reinterpret_cast<void*>(&FallWindHook),reinterpret_cast<void**>(&g_trueFallWind),"climbing falling wind",&attempts);
+    InterlockedExchange(&g_windState,hooked?1:-1);
+    LOG("[CLIMBWIND] %s - the game's falling wind loop while a climbing hand holds: StopSound export %s | falling check +C8A560 detour %s "
+        "(%d attempt(s)) -> %s",hooked?"READY":"REFUSED",g_stopSound?"found":"*** MISSING ***",
+        !g_stopSound?"not tried":hooked?"COMMITTED":"*** NOT LIVE ***",attempts,
+        hooked?"the wind is silenced while a hand holds; a let-go hands it back to the game":
+               "the game's wind plays during holds as before (~2 s into a climb)");
+}
 // Game update thread (ClimbGameTick): a claimed press that found nothing to hold -> the nearest renderable line to the HAND; within
 // zipline::kReachM -> post the request ZipServe mounts. True = posted (the caller drops the press). COST: only on such a press's tick:
 // count x (three SEH vec reads + one model read + ~25 flops), IsRenderable for each closer candidate.
@@ -1980,7 +2077,7 @@ void ClimbGameTick(void* vis)
     frame.enabled=ClimbingEnable;
     Native native{};
     const bool ready=ClimbingEnable && Resolve();
-    if (ready) { RoomscaleProbeTick(); NativeClimbSurfaceTick(); PoleInstall(); ZipInstall(); }   // PoleInstall: once (trace 20261129_2140); ZipInstall: once (trace 20261201_2100)
+    if (ready) { RoomscaleProbeTick(); NativeClimbSurfaceTick(); PoleInstall(); ZipInstall(); FallWindInstall(); }   // PoleInstall: once (trace 20261129_2140); ZipInstall: once (trace 20261201_2100); FallWindInstall: once (trace 20261210_1104)
     const bool nativeOK=ready && RoomscaleLive() && NativeState(native,true) && native.player==local;
     const NativeLedgeSnapshot nativeLedge=ready?NativeLedgeQuery(local):NativeLedgeSnapshot{};
     const NativeClimbSurface nativeSurface=ready?NativeClimbSurfaceQuery(local):NativeClimbSurface{};

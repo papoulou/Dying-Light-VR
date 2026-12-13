@@ -138,6 +138,8 @@ add_library(LibOVRRT64_1 SHARED
     # The weapon wheel's fists badge (trace docs/traces/20261202_1545_fists_badge.md): the game's fists on a release on the badge.
     ${SRC_ROOT}/ovr2xr/fistswap.cpp
     ${SRC_ROOT}/ovr2xr/controllers.cpp
+    # The per-weapon controller grip offset (trace docs/traces/20261209_1048_weapon_grip_offset.md).
+    ${SRC_ROOT}/ovr2xr/weaponoffset.cpp
     # The body-tracked elbow (rig_elbow_body_tracking, 2026-11-08): XR_FB_body_tracking when the runtime offers it.
     ${SRC_ROOT}/ovr2xr/bodytrack.cpp
     ${SRC_ROOT}/ovr2xr/holster.cpp
@@ -152,11 +154,31 @@ add_library(LibOVRRT64_1 SHARED
     # Hand-open lids (docs/superpowers/plans/2026-11-18-hand-open-lids-phase2.md): lid bone from the hand, the game's own open /
     # take, items on the hand. The decision is lidhand_logic.h (tests/lidhand_logic_test.cpp).
     ${SRC_ROOT}/ovr2xr/lidhand.cpp
+    # Catching the grip-thrown weapon (docs/superpowers/plans/2026-12-11-weapon-throw-catch.md Task 7, trace
+    # docs/traces/20261211_1500_weapon_catch.md): the hand-off from the flight detour to lidhand's catch. The decision is
+    # weaponcatch_logic.h (tests/weaponcatch_logic_test.cpp).
+    ${SRC_ROOT}/ovr2xr/weaponcatch.cpp
+    # The hold after a throw (trace docs/traces/20261211_1250_grip_speed_and_throw_hold.md): a detour on the quick-slot select
+    # refuses the game's automatic draws until a catch, a manual swap or a load. The decision is weaponhold_logic.h
+    # (tests/weaponhold_logic_test.cpp).
+    ${SRC_ROOT}/ovr2xr/weaponhold.cpp
+    # The weapon effects follow the placed weapon (trace docs/traces/20261211_1603_weapon_fx_follow.md): CreateElementalFx's one
+    # create-and-link call relinked to the placed holder. The arithmetic is weaponfx_logic.h (tests/weaponfx_logic_test.cpp).
+    ${SRC_ROOT}/ovr2xr/weaponfx.cpp
     # The fuse panels by hand (docs/superpowers/plans/2026-12-04-fuse-panel-by-hand.md, trace docs/traces/20261204_1118_fuse_hand.md):
     # ticked from LidHandTick, handed the gathered panels by NearbyHook. The decision is fusehand_logic.h (tests/fusehand_logic_test.cpp).
     ${SRC_ROOT}/ovr2xr/fusehand.cpp
+    # The lever / safe-zone switch by hand (docs/superpowers/plans/2026-12-09-lever-and-safezone-switch-by-hand.md, trace
+    # docs/traces/20261209_1435_switch_hand.md): ticked from LidHandTick after FuseHandTick, handed the gathered switches by NearbyHook.
+    # The decision is switchhand_logic.h (tests/switchhand_logic_test.cpp).
+    ${SRC_ROOT}/ovr2xr/switchhand.cpp
     # The in-world prompt (trace docs/traces/20261123_1356_inworld_prompt_quad.md): one quad carrying the game's own prompt image.
     ${SRC_ROOT}/ovr2xr/promptquad.cpp
+    ${SRC_ROOT}/ovr2xr/throwmarks.cpp
+    # The quest objective markers at depth (trace docs/traces/20261210_1600_objective_markers_at_depth.md).
+    ${SRC_ROOT}/ovr2xr/objmarks.cpp
+    # The enemy visibility markers at depth (trace docs/traces/20261210_1820_enemy_visibility_markers_at_depth.md).
+    ${SRC_ROOT}/ovr2xr/vismarks.cpp
     # Grab bodies by hand (docs/superpowers/plans/2026-10-23-body-grab.md): the ragdoll pull, driven from the player-update tail.
     # The decisions are bodygrab_logic.h + looting_logic.h's DRAG state (tests/bodygrab_logic_test.cpp, looting_logic_test.cpp).
     ${SRC_ROOT}/ovr2xr/bodygrab.cpp

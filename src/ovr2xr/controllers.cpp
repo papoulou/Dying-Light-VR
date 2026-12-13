@@ -11,6 +11,7 @@
 #include "../common/log.h"
 #include "steady_logic.h"
 #include "uipin.h"          // uipin::GamePausedForMenu - the finger weights held in a pause (trace 20261113_1655)
+#include "weaponoffset.h"   // WeaponOffsetLocalM - the per-weapon grip offset (trace 20261209_1048_weapon_grip_offset)
 
 #define LOG(...) ::dlvr::LogTo("dlvr_ovr2xr.log", __VA_ARGS__)
 
@@ -55,12 +56,21 @@ float RigHandOffsetLUpCm    = 0.0f;
 float RigHandOffsetLRightCm = 0.0f;
 
 // The grip-local offset in metres (x = right, y = up, z = -forward: the grip frame's own axes). False when it is all zero.
+// = the six settings above + the per-weapon record of the live held model (weaponoffset.h; trace 20261209_1048_weapon_grip_offset):
+// ControllersLocate and the wrist HUD's grip-space quads both read this, so the drawn hand and the HUD on it move together.
+// COST: + one seqlock read of 3 floats (WeaponOffsetLocalM).
 bool RigHandOffsetLocalM(Hand hand, float out[3])
 {
     const bool l = hand == kLeftHand;
     out[0] = 0.01f * (l ? RigHandOffsetLRightCm : RigHandOffsetRRightCm);
     out[1] = 0.01f * (l ? RigHandOffsetLUpCm : RigHandOffsetRUpCm);
     out[2] = -0.01f * (l ? RigHandOffsetLFwdCm : RigHandOffsetRFwdCm);
+    float w[3];
+    if (WeaponOffsetLocalM(l ? 1 : 0, w)) {
+        out[0] += w[0];
+        out[1] += w[1];
+        out[2] += w[2];
+    }
     return out[0] != 0.0f || out[1] != 0.0f || out[2] != 0.0f;
 }
 // [DEP: diag_steady] required-for=[STEADY] per-second windows per hand (DiagSteady) - raw vs steadied frame-to-frame
@@ -1730,6 +1740,22 @@ bool GetControllerGripPose(Hand hand, XrPosef& outPose)
         }
     }
     return false;
+}
+
+// The grip pose WITHOUT the per-weapon part (trace 20261209_1048_weapon_grip_offset): the arm calibration samples this, so calibrating
+// while holding a tuned weapon measures the same point as empty-handed. The settings offset stays in (as before this feature). The
+// per-weapon delta is turned by THIS pose's orientation - the same rotation ControllersLocate applied (orientations are never shifted).
+bool GetControllerGripPoseBase(Hand hand, XrPosef& outPose)
+{
+    if (!GetControllerGripPose(hand, outPose)) { return false; }
+    float w[3], d[3];
+    if (WeaponOffsetLocalM(hand == kLeftHand ? 1 : 0, w)) {
+        RotateByQuat(outPose.orientation, w, d);
+        outPose.position.x -= d[0];
+        outPose.position.y -= d[1];
+        outPose.position.z -= d[2];
+    }
+    return true;
 }
 
 bool GetControllerGripSample(Hand hand, ControllerGripSample& outSample)

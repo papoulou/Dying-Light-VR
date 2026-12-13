@@ -814,6 +814,33 @@ void ExtraAnimIds()
         dd = std::fmax(dd, std::fabs(kWalkerLoad[kGateLoadSeatFrame - 1].shellM[0][i] - kWalkerSeatRound[i]));
     }
     CHECK(dd < 1e-4f);
+    // THE REAL CHAMBER (trace 20261213_1530; spec 2026-11-09 3.5(a) corrected): the seated round is on a chamber's axis of OUR meshes (radius and angle from the
+    // cylinder's axis (0, 68.0), the Sixshooter's with the cylinder turned kSixGateTurnDeg), its rim within 2 mm of the cylinder's rear face. CONTROL: the old seat
+    // (-8.1, 54.5) is off every chamber.
+    const auto offChamber = [](float x, float y, float radius, float turnDeg) {
+        float best = 1e9f;
+        for (int j = 0; j < 6; ++j) {
+            const float a = (90.0f + 60.0f * static_cast<float>(j) + turnDeg) * 3.14159265f / 180.0f;
+            best = std::fmin(best, std::hypot(x - radius * std::cos(a), y - (0.0680f + radius * std::sin(a))));
+        }
+        return best;
+    };
+    CHECK(offChamber(kSixSeatRound[3], kSixSeatRound[7], 0.0186f, kSixGateTurnDeg) < 0.001f);
+    CHECK(offChamber(kWalkerSeatRound[3], kWalkerSeatRound[7], 0.0149f, kWalkerGateTurnDeg) < 0.001f);
+    CHECK(offChamber(-0.0081f, 0.0545f, 0.0186f, 0.0f) > 0.004f && offChamber(-0.0081f, 0.0545f, 0.0149f, 0.0f) > 0.004f);   // as shipped: no turn
+    CHECK(std::fabs(kSixSeatRound[11] + 0.0009f - 0.0847f) < 0.002f && std::fabs(kWalkerSeatRound[11] + 0.0009f - 0.1017f) < 0.002f);   // the rim
+    // the hand keeps its place ON the round: the round in the hand is the same in the old and the new table (shellH), and hand x shellH = shellM
+    float rel = 0.0f;
+    for (int g = 0; g < 2; ++g) {
+        for (int k = 0; k < 7; ++k) {
+            const DbFrame& f = g ? kWalkerLoad[k] : kSixLoad[k];
+            for (int r = 0; r < 3; ++r) {
+                const float p = f.hand[4 * r] * f.shellH[0][3] + f.hand[4 * r + 1] * f.shellH[0][7] + f.hand[4 * r + 2] * f.shellH[0][11] + f.hand[4 * r + 3];
+                rel = std::fmax(rel, std::fabs(p - f.shellM[0][4 * r + 3]));
+            }
+        }
+    }
+    CHECK(rel < 1e-4f);
     // the extra rows are built on the SAME hand as the double-barrel tables (the finger pass checks the rests once against kDbOpen)
     float worst = 0.0f;
     for (int k = 0; k < 16; ++k) {

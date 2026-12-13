@@ -27,13 +27,27 @@ extern float ReloadFlickDps;    // reload_flick_dps   - the double-barrel's flic
 // THE CROSSBOW (plan 2026-11-03-manual-reload-crossbow Task 5): playerModel = the captured player body (BoneProbeCapturedModel) and
 // lHandId = its l_hand element (E6(17), checked against the name "l_hand" by the caller - the bow nock's r_hand rule), -1 = unresolved
 // (no bolt is carried in the hand then). Read only while a crossbow bolt is carried / laid: one world-accessor read per update.
+// F5b stage 3 (trace docs/traces/20261212_1500_f5b3_right_reload.md): while a gun is wielded LEFT the caller gives the RIGHT hand instead (its
+// achieved / drawn / commanded, and r_hand's element in lHandId) and gunHolderW = the gun's Holder (else holder_0) world. leftHolderT stays the
+// LEFT one. gunHolderW null = the gun stands down (the game reloads it). Not read with no gun left.
 void ReloadTick(void* playerVis, const float* leftPos, const float* leftR9, bool leftAchieved, const float* leftCmdPos,
-                const float* leftHolderT, void* playerModel, int lHandId);
+                const float* leftHolderT, void* playerModel, int lHandId, const float* gunHolderW);
 
 // GAME THREAD, the player-update tail, INSTEAD of ReloadTick while manual_reload=0: a crossbow bolt still carried on l_hand goes home
 // (or is forgotten when the held model is not its crossbow), and the crossbow's left-shoulder take / bolt-visibility flags drop.
 // COST: four loads when nothing of the crossbow is live (always, unless manual_reload was switched off mid-reload).
 void ReloadOffTick();
+
+// F5b stage 1 Task 6 (trace docs/traces/20261211_1945_f5b_left_gun_throw_standdown.md): the manual reload STANDS DOWN while a gun is wielded
+// in the LEFT hand that the RIGHT one cannot reload (F5b stage 3: a part on one side, or the mirror refused by name) = ManualReload &&
+// WeaponHandLeftGun() && !ReloadHandRight(). ReloadTick then takes the put-away path, the game's own reload start / fill go through, and
+// every published query (mag, lock, pin, finger pose, L1 / R2 withholds) reads false. Any thread. COST: no left gun = one bool + one load.
+bool ReloadStandsDown();
+
+// F5b stage 3 build 1 (trace docs/traces/20261212_1500_f5b3_right_reload.md): the RIGHT hand reloads the gun wielded LEFT now. Then every "left
+// hand" below (the lock, the fingers, the pump / double-barrel animation) is the RIGHT one: an arm is the reload's when isLeft != this.
+// Any thread. COST: no left gun = one bool + one load.
+bool ReloadHandRight();
 
 // THE PUMP SHOTGUN (plan 2026-11-04-manual-reload-pump-shotgun Task 4). Published by ReloadTick (game thread) while a manual pump is
 // driven; stale after 150 ms (a pump put away / the tail stopped -> false). Any thread.
@@ -93,7 +107,8 @@ void ReloadNoteFingerPass(int pinsWritten);
 // scePad poll (pad thread), BEFORE the vr_grip block, AFTER HolsterLeftPoll. Publishes the LEFT grip for the step machine and returns
 // withholdL1 = true for a left-grip press that a reload step owns (the press began with the hand at the mag / slide or mid-reload),
 // so the grip's L1 does not reach the game. COST: manual_reload=0 -> one bool test; on: one squeeze read + two volatile reads.
-void ReloadPadPoll(bool vrGripOn, bool& withholdL1);
+// F5b stage 3: the RIGHT grip and withholdR1 while ReloadHandRight().
+void ReloadPadPoll(bool vrGripOn, bool& withholdL1, bool& withholdR1);
 
 // Pad thread, after the throwable / loot rules: true while the held manual pistol must not fire (a reload step is live). Then the
 // R2 byte is zeroed. COST: one bool test + two volatile reads. The crossbow: true in every step but Idle (xbow_logic.h withholdR2).

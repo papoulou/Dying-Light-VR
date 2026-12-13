@@ -16,9 +16,10 @@ namespace dlvr::fusehand {
 constexpr float kMatchTolM = 0.25f;      // a found panel matches a table row within this (spec 4.1)
 constexpr float kSearchRadiusM = 2.0f;   // the far search's radius at a row's position (spec 4.1b)
 constexpr float kSearchRangeM = 80.f;    // only rows within this of the player are searched (spec 4.1b)
-constexpr float kCaptureM = 0.03f;       // a fuse centre within this of an empty socket's seat ...
-constexpr float kCaptureDeg = 30.f;      // ... and its long axis within this of the socket's outward axis -> it snaps in (spec 4.4)
+constexpr float kCaptureM = 0.06f;       // a fuse centre within this of an empty socket's seat ... (Jay 2026-12-09 "60 mm and 45 deg"; was 0.03)
+constexpr float kCaptureDeg = 45.f;      // ... and its long axis within this of the socket's outward axis -> it snaps in (spec 4.4; was 30)
 constexpr float kSeatTwistDeg = 90.f;    // twisted this far in the screwing direction -> SEATED (spec 4.4)
+constexpr float kTwistTickDeg = 30.f;    // a haptic tick each time the twist crosses a step of this upward (Jay 2026-12-09 "Twist ticks")
 constexpr float kCarryMaxM = 3.0f;       // the hand carried further than this from the panel -> the fuse goes back to its spot
 constexpr unsigned kSearchEveryMs = 1000;   // at most one far search per this
 
@@ -91,6 +92,14 @@ inline float AdvanceTwist(float twistDeg, float handRollDeltaDeg, float twistSig
 }
 
 inline bool IsSeated(float twistDeg) { return twistDeg >= kSeatTwistDeg; }
+
+// A haptic tick: the twist crossed a kTwistTickDeg step upward (screwing in) and is not yet seated - the seat has its own buzz.
+// Unscrewing never ticks; screwing back across a step ticks again.
+inline bool TwistTick(float prevDeg, float nowDeg)
+{
+    if (nowDeg <= prevDeg || IsSeated(nowDeg)) return false;
+    return std::floor(nowDeg / kTwistTickDeg) > std::floor(prevDeg / kTwistTickDeg);
+}
 
 // The fuse bone's local at twistDeg in socket s: the clip's start-of-twist local (0) to its end local (kSeatTwistDeg) - the rotation
 // turned about the two frames' relative axis by the twist fraction, the translation (the push-in) linear. Both ends exact.

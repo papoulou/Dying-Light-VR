@@ -19,6 +19,8 @@
 #include "calibscreen.h"  // CalibScreenOpen / CalibScreenActive - the calibration screen (build A)
 #include "boneblend.h"    // SnapTurnStatus / ComfortTurnMode - the VR Comfort tab's status line
 #include "controllers.h"
+#include "weaponoffset.h"        // the per-weapon hand position rows (trace 20261209_1048_weapon_grip_offset)
+#include "weaponoffset_logic.h"  // kModelMax / kLimitCm
 #include "grappleaim.h"   // FireReticle3d / GetGunDot - the gun reticle's point
 #include "headpose.h"     // GetHeadPose - the fire_reticle_3d probe's cross-check; the holster sphere's facing
 #include "holster.h"      // HolsterZoneWorld / HolsterZoneParams / HolsterPlacing - the holster sphere (place-by-hand Task 4)
@@ -2420,6 +2422,74 @@ void DrawControlsTab()
     }
 }
 
+// The per-weapon hand position (Jay 2026-12-09; trace docs/traces/20261209_1048_weapon_grip_offset.md): the held weapon MODEL's six
+// offsets, ADDED to the hand position rows above while that model is held. The model the rows edit is captured when a row becomes
+// active and kept until every row is released, so a release after a weapon switch saves to the model the row NAMED (Review Focus 2).
+// Saved on release / Reset at once, an arrow-step burst 1 s after its last step (WeaponOffsetSet / WeaponOffsetSaveIfDue). COST: one
+// shared-lock read per menu frame while the node is open.
+// + the six hand ANGLES (Jay 2026-12-09: "Keep position and add rotation"; trace docs/traces/20261209_1125_weapon_grip_rotation.md):
+// rows 6..11 add to the hand angle rows above (bend A / bend B / twist), -90..90 degrees, arrow step 1.
+void DrawWeaponOffsetRows()
+{
+    constexpr int kN = weaponoffset::kValues;
+    static char  s_model[weaponoffset::kModelMax] = {};
+    static float s_v[kN] = {};
+    static bool  s_editing = false;   // a row was active last frame: keep s_model / s_v
+    if (!s_editing) { WeaponOffsetLive(s_model, sizeof(s_model), s_v); }
+    ImGui::Spacing();
+    ImGui::Separator();
+    if (!s_model[0]) {
+        ImGui::TextDisabled("This weapon: hold a weapon to adjust its own hand position and angle.");
+        return;
+    }
+    ImGui::Text("This weapon: %s", s_model);
+    static const char* const kLabel[kN] = {
+        "This weapon - Right hand position: forward / back (cm)", "This weapon - Right hand position: up / down (cm)",
+        "This weapon - Right hand position: right / left (cm)",   "This weapon - Left hand position: forward / back (cm)",
+        "This weapon - Left hand position: up / down (cm)",       "This weapon - Left hand position: right / left (cm)",
+        "This weapon - Right hand angle: bend A (degrees)",       "This weapon - Right hand angle: bend B (degrees)",
+        "This weapon - Right hand angle: twist (degrees)",        "This weapon - Left hand angle: bend A (degrees)",
+        "This weapon - Left hand angle: bend B (degrees)",        "This weapon - Left hand angle: twist (degrees)" };
+    static const char* const kHelpPos =
+        "Adds to the hand position above while you hold this weapon model. Saved for every copy of it. 0 = only the hand position above.";
+    static const char* const kHelpAng =
+        "Turns the hand (and this weapon in it) on the controller, added to the hand angle above, while you hold this weapon model. "
+        "Saved for every copy of it. 0 = only the hand angle above.";
+    // (c) the LEFT rows act only while the left hand is on the weapon (Jay 2026-12-09 "On the weapon only").
+    static const char* const kHelpPosL =
+        "Adds to the left hand position above while your left hand is on this weapon model: holding it, or gripping it two-handed. "
+        "A free left hand is not moved. Saved for every copy of it. 0 = only the hand position above.";
+    static const char* const kHelpAngL =
+        "Turns the left hand on the controller, added to the hand angle above, while your left hand is on this weapon model: holding "
+        "it, or gripping it two-handed. A free left hand is not turned. Saved for every copy of it. 0 = only the hand angle above.";
+    bool anyActive = false;
+    for (int k = 0; k < kN; ++k) {
+        const bool  angle = k >= weaponoffset::kPositions;
+        const float lim   = weaponoffset::LimitOf(k);
+        const float before = s_v[k];
+        char id[32];
+        _snprintf_s(id, sizeof(id), _TRUNCATE, "##weaponoffset%d", k);
+        const bool leftRow = angle ? k >= weaponoffset::kPositions + 3 : k >= 3;
+        const char* help = angle ? (leftRow ? kHelpAngL : kHelpAng) : (leftRow ? kHelpPosL : kHelpPos);
+        const bool changed = RowSliderF(kLabel[k], id, &s_v[k], -lim, lim, "%.1f", help);
+        const bool released = ImGui::IsItemDeactivatedAfterEdit();
+        const bool active = ImGui::IsItemActive();
+        ArrowStepFocusedSlider(&s_v[k], -lim, lim, angle ? 1.0f : 0.2f);
+        anyActive = anyActive || active;
+        // An arrow step: saved ONCE, 1 s after the last step (Jay 2026-12-09 (c) "1 s after last step"; trace
+        // 20261209_1235_weapon_minors_c_d) - WeaponOffsetSaveIfDue in OverlayPoll. A release saves at once.
+        const bool stepped = s_v[k] != before && !active;
+        if (changed || released || stepped) {
+            WeaponOffsetSet(s_model, s_v, released ? WeaponOffsetSave::Now : (stepped ? WeaponOffsetSave::Soon : WeaponOffsetSave::No));
+        }
+    }
+    s_editing = anyActive;
+    if (MenuButton("Reset this weapon", ImVec2(0.0f, 0.0f), "Sets this weapon model's twelve values (position and angle) back to 0 and saves.")) {
+        WeaponOffsetReset(s_model);
+        for (float& f : s_v) { f = 0.0f; }
+    }
+}
+
 void DrawComfortTab()
 {
     // The menu-panel settings (every key starting ui_panel_) are drawn in their own node below, not in the tab's flat list
@@ -2476,8 +2546,26 @@ void DrawComfortTab()
             const Setting& st = all[i];
             if (st.locked || TabForSetting(st) != Tab::Comfort || !isRig(st)) { continue; }
             if (!adv && isHandTune(st)) { continue; }
+            // (d) Jay 2026-12-09 "Zero + stop recurring" (trace 20261209_1235_weapon_minors_c_d): a hand angle / position row the menu
+            // CHANGED is rounded to 0.1, like the per-weapon rows - stepping back lands on exactly 0, never ~1e-7. Rounded once no
+            // control is held (a drag / an Xbox-pad adjust builds on the live value, so rounding mid-drag could hold a fine step back);
+            // an arrow / right-stick step is not an ImGui-held control, so it rounds at once. A value the menu did not change is left as
+            // it is. COST: one compare per drawn hand row; the flag vector is sized once.
+            const bool snap = isHandTune(st) && st.type == SetType::Float;
+            const float before = snap ? *static_cast<const float*>(st.value) : 0.0f;
             DrawOneSetting(st, i);
+            if (snap) {
+                static std::vector<unsigned char> s_edited;
+                if (s_edited.size() < static_cast<size_t>(count)) { s_edited.resize(static_cast<size_t>(count), 0); }
+                float* v = static_cast<float*>(st.value);
+                if (*v != before) { s_edited[static_cast<size_t>(i)] = 1; }
+                if (s_edited[static_cast<size_t>(i)] && !ImGui::IsAnyItemActive()) {
+                    *v = weaponoffset::Snap01(*v);
+                    s_edited[static_cast<size_t>(i)] = 0;
+                }
+            }
         }
+        if (adv) { DrawWeaponOffsetRows(); }   // the per-weapon hand position (trace 20261209_1048_weapon_grip_offset), Advanced only
         ImGui::TreePop();
     }
     ImGui::Spacing();
@@ -2709,8 +2797,19 @@ void DrawHudTab()
     rows("Menu panel", "hudtab_menu", [](const Setting& st) { return KeyHasPrefix(st.key, "ui_panel_"); });
     // the in-world prompt's three (trace 20261123_1730) get their own section; HUD panel excludes them so none is drawn twice
     const auto isPrompt = [](const Setting& st) { return KeyHasPrefix(st.key, "ui_prompt_") || strcmp(st.key, "inworld_prompts") == 0; };
-    rows("HUD panel", "hudtab_hud", [&](const Setting& st) { return !KeyHasPrefix(st.key, "ui_panel_") && !isPrompt(st); });
+    // the Multithrow marks' size (trace 20261210_1400; no switch since 20261210_1440) gets its own section too; HUD panel excludes it
+    const auto isThrowMark = [](const Setting& st) { return strcmp(st.key, "ui_throwmark_size") == 0; };
+    // the quest objective markers' two (trace 20261210_1600) get their own section too; HUD panel excludes them
+    const auto isObjMark = [](const Setting& st) { return KeyHasPrefix(st.key, "ui_objmark_"); };
+    // the enemy visibility markers' size (trace 20261210_1820) gets its own section too; HUD panel excludes it
+    const auto isVisMark = [](const Setting& st) { return KeyHasPrefix(st.key, "ui_vismark_"); };
+    rows("HUD panel", "hudtab_hud", [&](const Setting& st) {
+        return !KeyHasPrefix(st.key, "ui_panel_") && !isPrompt(st) && !isThrowMark(st) && !isObjMark(st) && !isVisMark(st);
+    });
     rows("Prompts in the world", "hudtab_prompts", [&](const Setting& st) { return isPrompt(st); });
+    rows("Throw marks in the world", "hudtab_throwmarks", [&](const Setting& st) { return isThrowMark(st); });
+    rows("Objective markers in the world", "hudtab_objmarks", [&](const Setting& st) { return isObjMark(st); });
+    rows("Enemy visibility markers in the world", "hudtab_vismarks", [&](const Setting& st) { return isVisMark(st); });
     if (MenuSection("Wrist HUD", "hudtab_wrist", true)) {
         DrawWristHud();
         ImGui::TreePop();
@@ -3774,6 +3873,9 @@ bool OverlayInit(ID3D11Device* device, XrSession session)
 
 void OverlayPoll()
 {
+    // (c) Jay 2026-12-09 "1 s after last step" (trace 20261209_1235_weapon_minors_c_d): a "This weapon" arrow-step burst is written
+    // here, menu open or shut - before every early return below. COST: one volatile read when nothing is pending.
+    WeaponOffsetSaveIfDue();
     // BETA TREE: says once which menu this binary carries, so a log names the tree that ran.
     static bool loggedBeta = false;
     if (!loggedBeta) {

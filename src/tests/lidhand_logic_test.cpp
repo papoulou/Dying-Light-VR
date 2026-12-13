@@ -331,6 +331,38 @@ static void TestEdge(const char* object, double wantR, bool deliberateMiss)
     Check(deliberateMiss ? !Near(turned, h->openDeg, 0.01) : Near(turned, h->openDeg, 0.01), what);
 }
 
+// (f1) trace 20261209_1355 - every row's stored edge (lid bone's own frame) runs ALONG the hinge axis as the runtime sees it:
+//      R(rest)^T . axis. TestEdge's R cannot see the 12-09 bug - the furniture chest's old edge was a 0.085 m post at one END of the
+//      lid's front, ~0.514 m from the hinge line, across the axis. deliberateMiss feeds that OLD edge against the chest row: must FAIL.
+static double EdgeAxisCos(const LidHinge& h, const float edge[6])
+{
+    double ab[3], ed[3], na = 0.0, ne = 0.0, dot = 0.0;
+    for (int j = 0; j < 3; ++j) {
+        ab[j] = h.rest[0 * 4 + j] * h.axis[0] + h.rest[1 * 4 + j] * h.axis[1] + h.rest[2 * 4 + j] * h.axis[2];
+        ed[j] = static_cast<double>(edge[3 + j]) - edge[j];
+    }
+    for (int j = 0; j < 3; ++j) { na += ab[j] * ab[j]; ne += ed[j] * ed[j]; dot += ab[j] * ed[j]; }
+    return (na > 0.0 && ne > 0.0) ? std::fabs(dot) / std::sqrt(na * ne) : 0.0;
+}
+static void TestEdgeAlongAxis(bool deliberateMiss)
+{
+    static const float kOldChestEdge[6] = { 0.513494f, 0.495560f, 0.023337f, 0.514095f, 0.495560f, -0.061744f };   // shipped 11-18..12-09
+    char what[200];
+    int n = 0;
+    for (const LidHinge& h : kLidHinges) {
+        const bool chest = std::strcmp(h.object, "furniture_chest_a_opening") == 0;
+        if (deliberateMiss && !chest) { continue; }
+        const double c = EdgeAxisCos(h, deliberateMiss ? kOldChestEdge : h.edge);
+        std::snprintf(what, sizeof(what), "%s edge along the hinge axis: |cos| %.5f (want %s>= 0.999)%s", h.object, c,
+                      deliberateMiss ? "NOT " : "", deliberateMiss ? " - DELIBERATE MISS (the old chest edge)" : "");
+        Check(deliberateMiss ? c < 0.999 : c >= 0.999, what);
+        if (deliberateMiss) { std::printf("  (miss: old chest edge |cos| %.5f -> %s)\n", c, c >= 0.999 ? "PASSED - BAD" : "refused - good"); }
+        ++n;
+    }
+    std::snprintf(what, sizeof(what), "edge-along-axis rows checked %d (want %s)", n, deliberateMiss ? "1" : "every row");
+    Check(deliberateMiss ? n == 1 : n == static_cast<int>(sizeof(kLidHinges) / sizeof(kLidHinges[0])), what);
+}
+
 // (f2) trace 20261121_1549 - the door tie-break on the wardrobe's two doors (one mesh, both lid bones' parent = bone_root, so both
 //      rows are in ONE frame - parentW = identity as TestEdge). Their closed edges meet at the seam. A hand 10% in from the seam on the
 //      LEFT leaf: left overshoot 0, right > 0.04 m; the mirror for the right leaf. deliberateMiss puts the hand on the OTHER leaf
@@ -641,6 +673,10 @@ int main()
     TestEdge("furniture_j_opening (left door)", 0.498, false);
     TestEdge("furniture_j_opening (right door)", 0.498, false);
     TestEdge("loot_wardrobe (left door)", 0.538, true);
+    // trace 20261209_1355 - the furniture chest's edge regenerated in bone_lid's real parent frame (R from the tool's run, 12-09)
+    TestEdge("furniture_chest_a_opening", 0.515, false);
+    TestEdgeAlongAxis(false);
+    TestEdgeAlongAxis(true);
     TestLeafOvershoot(false);
     TestLeafOvershoot(true);
     TestDistances();

@@ -20,10 +20,12 @@
 #include "calibscreen.h"    // CalibScreenActive - blocks input like the mod menu
 #include "camhook.h"        // CamHookGetOpenXrToGameYaw, CamHookGetRenderedViewMatrix
 #include "uipin.h"          // uipin::GameMenuOpen - an in-game menu is fed as a blocking menu (game-menu input pass-through)
+#include "weaponcatch.h"    // WeaponCatchTrack - the grip-thrown weapon is handed to the catch (plan 2026-12-11 Task 5)
 #include "controllers.h"
 #include "headpose.h"
 #include "holster.h"        // HolsterHipCentre(0), HolsterRHipRadius - the RIGHT hip zone (the R2 ready, spec 2026-11-01)
 #include "holster_logic.h"  // holster::LocalOffset, holster::kExitScale
+#include "gripspeed_logic.h" // fix list 6b (trace 20261211_2010): a forward grip throw at the game's speed
 #include "overlay.h"        // OverlayVisible - the mod menu
 
 #include <windows.h>
@@ -168,6 +170,10 @@ constexpr float     kStartAheadM      = 0.1f;    // the object starts this far a
 constexpr float     kMaxStartGapM     = 1.0f;    // ruling R20: start further than this from the game's spawn = refuse it all
 constexpr float     kAimReachPerSpeed = 3.0f, kAimNearestM = 0.5f, kAimFarthestM = 40.0f;   // Mamfro's star reach
 constexpr float     kKeepTargetDeg    = 12.0f;   // Mamfro's KEEP_TARGET: a locked target this close to the hand's line stays
+// ENGINE_ARCHITECTURE "THROWING STARS" (OUR gamedll corpus, 2026-12-10): +BA4C70 sets player byte +2850 = MULTI-THROW IN PROGRESS
+// (Multithrow skill, type 40, readied > 0.8 s); +2864 = the marked-target count; the release +DD1AD0 takes its multi branch on both.
+constexpr size_t    kMultiInProgressOff = 2850;
+constexpr size_t    kMultiMarkedOff     = 2864;
 constexpr int       kMaxInstallTries  = 10;
 
 constexpr unsigned char kL2Off = 0x08, kR2Off = 0x09;
@@ -201,6 +207,23 @@ volatile LONG  g_padTid        = 0;         // the pad poll's OS thread, for the
 // consumed by the launch detour, read by the aim-point detour. 0 = none. Milliseconds on NowMs()'s clock.
 volatile LONG64 g_relTokenMs   = 0;
 void* volatile  g_relTokenCtrl = nullptr;
+// Spec 2026-12-10-star-lock-multithrow (trace 20261210_1200). Both written by SetStateHook BEFORE it stores a new token, so a fresh
+// token never pairs with an older release's flags. MULTI: the game's release takes its multi branch (player +2850 && +2864) - every
+// object of the release is left to the game. LOCKED: AimPointHook kept the game's auto-aim target at the release caller - FlightHook
+// keeps the game's own arc onto it.
+volatile LONG   g_relMulti     = 0;
+volatile LONG   g_relLocked    = 0;
+volatile LONG   g_relMarked    = 0;   // the marked count read with MULTI (the log only)
+// The GRIP melee throw's flight (plan 2026-12-11-weapon-throw-catch Task 5, trace 20261211_1300_gripthrow_flight). g_gripTrackMs: set
+// by ThrowableGripLetGo (game thread) at a grip throw the game accepted, cleared by FlightHook at the local player's first computing
+// flight step (one item per throw) or by the pad poll once older than kGripTrackMs (NOT SEEN). g_gripSnapBits: the grip let-go
+// snapshot's time (a double's bits; pad thread writes) - the flight uses the shared snapshot only when its time is this one.
+constexpr double kGripTrackMs  = 1500.0;   // = mthrow::kFastTimeoutMs, the fast release's own give-up
+volatile LONG64 g_gripTrackMs  = 0;
+volatile LONG   g_gripRope     = 0;
+volatile LONG64 g_gripSnapBits = 0;
+volatile LONG   g_nGripLetGo = 0, g_nGripFlight = 0, g_nGripRefused = 0, g_nGripUnseen = 0;
+bool            g_gripSnapWant = false;   // pad thread only: ThrowableGripSnapshotRequest -> ThrowablePadByte, the same poll
 volatile LONG   g_hooksLive    = 0;   // 1 = all four detours committed; the pad side readies nothing before
 bool            g_hooksRefused = false;   // ThrowableTick only: refused for the session (named in its line)
 int             g_installTries = 0;
@@ -250,6 +273,8 @@ volatile LONG g_nFlightOurs = 0, g_nFlightRefused = 0;
 volatile LONG g_nUnexpected = 0, g_nRelApplied = 0, g_nLaunchOurs = 0, g_nLaunchOther = 0, g_nLaunchLocalNotTaken = 0,
               g_nAimOurs = 0, g_nAimKept = 0, g_nAimNotThrow = 0, g_nCancelDone = 0, g_nCancelFault = 0,
               g_nCancelSkipped = 0, g_nCancelAtZero = 0;
+// Spec 2026-12-10: releases left to the game's multi branch / single throws that kept the game's lock / that did not.
+volatile LONG g_nMulti = 0, g_nLockKept = 0, g_nLockNot = 0;
 
 void CountCall(HookStats& s, bool ours)
 {
@@ -484,6 +509,36 @@ void PublishSnapshot(bool valid, const float pos[3], const float vel[3], double 
     InterlockedIncrement(&g_snapSeq);   // even: settled
 }
 
+// The shared snapshot with its own time (the grip flight matches it against g_gripSnapBits). Same seqlock read as
+// ThrowableReleaseSnapshot. False = none yet, torn 8 times, or not valid.
+bool SnapshotReadAt(throwable::Vec3& posWorld, throwable::Vec3& velWorld, double& tMs)
+{
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const LONG s0 = g_snapSeq;
+        if (s0 & 1) { continue; }
+        MemoryBarrier();
+        const float px = g_snapPos[0], py = g_snapPos[1], pz = g_snapPos[2];
+        const float vx = g_snapVel[0], vy = g_snapVel[1], vz = g_snapVel[2];
+        const double t = g_snapMs;
+        const bool valid = g_snapValid;
+        MemoryBarrier();
+        if (g_snapSeq != s0) { continue; }
+        if (s0 == 0 || !valid) { return false; }
+        posWorld = throwable::Vec3{ px, py, pz };
+        velWorld = throwable::Vec3{ vx, vy, vz };
+        tMs = t;
+        return true;
+    }
+    return false;
+}
+
+double BitsToMs(LONG64 bits)
+{
+    double d = 0.0;
+    std::memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
 // The let-go: the fastest motion in the window and the stroke around it (HandHistory, tracking space), mapped to world
 // with the yaw in force NOW, and the hand's world position now. Runs on the Release event only. Writes a one-line
 // description into `out` for the Release line.
@@ -508,7 +563,9 @@ void TakeSnapshot(double now, const throwable::Params& p, char* out, size_t outL
     const bool haveCam = CamHookGetRenderedViewMatrix(m, &camAge);
     XrPosef head{}, grip{};
     const bool headOk = GetHeadPose(head);
-    const bool gripOk = GetControllerGripPose(kRightHand, grip);
+    // step 2 W5 (trace 20261211_1530): the weapon hand's grip (the left while hand 0's weapon is drawn in the left - a throwable in
+    // hand 0 is never the left-wielded item, so a throwable's snapshot reads the right as before). One load.
+    const bool gripOk = GetControllerGripPose(WeaponHandLeft() ? kLeftHand : kRightHand, grip);
     float off[3] = { 0, 0, 0 };
     bool offOk = false;
     if (headOk && gripOk) {
@@ -669,10 +726,13 @@ void ThrowablePadByte(unsigned char* p)
     throwable::Input in{};
     in.tMs = now;
     in.throwableSelected = thrSelected;
+    // F5b stage 1 Task 5 (trace 20261211_1930): LT = the trigger that feeds L2, RT = the one that feeds R2 - swapped while a gun is
+    // wielded LEFT (the right trigger is the quick throw / grapple then). One load.
+    const bool trigSwapped = TriggersSwapped();
     float lt = 0.0f, rt = 0.0f;
-    in.ltOk = GetControllerTrigger(kLeftHand, lt);
+    in.ltOk = GetControllerTrigger(trigSwapped ? kRightHand : kLeftHand, lt);
     in.lt = lt;
-    in.rtOk = GetControllerTrigger(kRightHand, rt);
+    in.rtOk = GetControllerTrigger(trigSwapped ? kLeftHand : kRightHand, rt);
     in.rt = rt;
     XrPosef head{}, lgrip{}, rgrip{};
     const bool headOk = GetHeadPose(head);
@@ -682,17 +742,24 @@ void ThrowablePadByte(unsigned char* p)
     float hc[3];
     // Spec 2026-11-01-manual-reload-design goal 2: R2 at the RIGHT hip readies (the left hip is the ammo pouch now). The RIGHT hip
     // zone in use (holster_hip_from_calib's belt centre, else holster_rhip_center_*), the RIGHT grip.
-    HolsterHipCentre(0, hc);
-    if (headOk && rgripOk) {
+    // F5b stage 3 (trace 20261212_1240): the ready zone is the hip of the hand that pulls R2 - the LEFT grip at the LEFT hip while the
+    // triggers are swapped (a gun wielded left; the right hip is the ammo pouch then).
+    static bool s_hipLeft = false;
+    if (s_hipLeft != trigSwapped) { s_hipLeft = trigSwapped; g_inHip = false; }   // the other hand: the zone's hysteresis starts again
+    const bool hgripOk = trigSwapped ? lgripOk : rgripOk;
+    const XrPosef& hgrip = trigSwapped ? lgrip : rgrip;
+    const float hipR = trigSwapped ? HolsterHipRadius : HolsterRHipRadius;
+    HolsterHipCentre(trigSwapped ? 1 : 0, hc);
+    if (headOk && hgripOk) {
         // The right hip's frame: body-locked when the holster body-lock has it latched, else head-relative.
         const float hp[3] = { head.position.x, head.position.y, head.position.z };
         const float hq[4] = { head.orientation.x, head.orientation.y, head.orientation.z, head.orientation.w };
-        const float gp[3] = { rgrip.position.x, rgrip.position.y, rgrip.position.z };
+        const float gp[3] = { hgrip.position.x, hgrip.position.y, hgrip.position.z };
         float lv[3];
-        HolsterZoneLocal(kHolsterRHip, kHolsterCallerThrowable, hp, hq, gp, lv);
+        HolsterZoneLocal(trigSwapped ? kHolsterLHip : kHolsterRHip, kHolsterCallerThrowable, hp, hq, gp, lv);
         const float dx = lv[0] - hc[0], dy = lv[1] - hc[1], dz = lv[2] - hc[2];
         hipDist = std::sqrt(dx * dx + dy * dy + dz * dz);
-        g_inHip = g_inHip ? hipDist <= HolsterRHipRadius * holster::kExitScale : hipDist < HolsterRHipRadius;
+        g_inHip = g_inHip ? hipDist <= hipR * holster::kExitScale : hipDist < hipR;
     } else {
         g_inHip = false;   // fails closed, as the holster: no pose, not in the zone
     }
@@ -731,12 +798,50 @@ void ThrowablePadByte(unsigned char* p)
     // The right hand's history: the RAW grip (a throw is fast - never the steadied copy), TRACKING space; mapped to world
     // only at the let-go with the yaw in force then, so a stick turn mid-swing is not read as hand speed. Pushed only when
     // the pose changed (poses are located once per frame; the poll is ~3x faster).
-    if (rgripOk) {
-        const float rp[3] = { rgrip.position.x, rgrip.position.y, rgrip.position.z };
+    // step 2 W5, RUN LW1 fix (trace 20261211_1530): the WEAPON hand's history - the left grip while hand 0's weapon is drawn in the left
+    // (RUN LW1's left grip throws flew at the still right hand's 0.25 m/s). A hand change clears the ring, so the jump between the two
+    // hands is never read as speed. A throwable is never the left-wielded item, so its throws read the right as before. COST: one load.
+    static bool s_histLeft = false;
+    const bool histLeft = WeaponHandLeft();
+    if (histLeft != s_histLeft) {
+        g_hist.Clear();
+        g_havePushed = false;
+        s_histLeft = histLeft;
+    }
+    if (histLeft ? lgripOk : rgripOk) {
+        const XrPosef& hg = histLeft ? lgrip : rgrip;
+        const float rp[3] = { hg.position.x, hg.position.y, hg.position.z };
         if (!g_havePushed || rp[0] != g_lastPushed[0] || rp[1] != g_lastPushed[1] || rp[2] != g_lastPushed[2]) {
             g_hist.Push(now, throwable::Vec3{ rp[0], rp[1], rp[2] });
             g_lastPushed[0] = rp[0]; g_lastPushed[1] = rp[1]; g_lastPushed[2] = rp[2];
             g_havePushed = true;
+        }
+    }
+
+    // The GRIP melee throw (plan 2026-12-11 Task 5): the right grip was let go this poll (GripThrowPressPoll ran earlier in it) - the
+    // let-go snapshot from the history just pushed, unless a throwable's decision is busy (its own snapshot is kept for its flight).
+    // COST: a bool test; at a let-go only, TakeSnapshot (the RT let-go's own cost) and at most one line.
+    if (g_gripSnapWant) {
+        g_gripSnapWant = false;
+        if (g_m.state() == throwable::State::Idle) {
+            char gx[640];
+            gx[0] = '\0';
+            TakeSnapshot(now, prm, gx, sizeof(gx));
+            const double t = now;
+            LONG64 bits = 0;
+            std::memcpy(&bits, &t, sizeof(bits));
+            InterlockedExchange64(&g_gripSnapBits, bits);
+        }   // (the LET-GO SNAPSHOT / NOT SNAPPED lines cut for 1.2, trace 20261213_2130)
+    }
+    {
+        const LONG64 gt = g_gripTrackMs;
+        if (gt != 0 && now - static_cast<double>(gt) > kGripTrackMs &&
+            InterlockedCompareExchange64(&g_gripTrackMs, 0, gt) == gt) {
+            const LONG n = InterlockedIncrement(&g_nGripUnseen);
+            // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+            LOG("throwable: [GRIPTHROW] GRIP FLIGHT NOT SEEN #%ld - no computing flight step of the local player's item (thrower +1464 "
+                "== player %p) within %.0f ms of the grip throw: no hand velocity, nothing handed to the catch",
+                n, static_cast<void*>(g_localPlayer), kGripTrackMs);
         }
     }
 
@@ -762,7 +867,7 @@ void ThrowablePadByte(unsigned char* p)
             reinterpret_cast<void*>(gr.ctrl), in.gameState, gr.released, reinterpret_cast<void*>(gr.rawItem),
             g_evalType, static_cast<size_t>(kSelThrowableRva), reinterpret_cast<void*>(g_evalThr),
             thrSelected ? 1 : 0, in.ltOk ? 1 : 0, in.lt, in.rtOk ? 1 : 0, in.rt, headOk ? 1 : 0, lgripOk ? 1 : 0,
-            rgripOk ? 1 : 0, hipDist, hc[0], hc[1], hc[2], HolsterRHipRadius,   // the RIGHT hip since 2026-11-01 (text kept: logid)
+            rgripOk ? 1 : 0, hipDist, hc[0], hc[1], hc[2], hipR,   // the RIGHT hip since 2026-11-01 (text kept: logid)
             holster::kExitScale, g_inHip ? 1 : 0, menuOpen ? 1 : 0, haveYaw ? "ok" : "NOT YET", rel * 57.2957795f,
             haveCam ? "ok" : "NOT AVAILABLE", camAge, prm.fullSpeed, prm.stillSpeed, prm.trigPress, prm.trigRelease);
     }
@@ -1027,6 +1132,18 @@ bool TargetWorld(uintptr_t model, const float local[3], float world[3])
     }
 }
 
+// The local player's multi-throw byte +2850 and marked count +2864 (ENGINE_ARCH "THROWING STARS"). False = a fault.
+bool ReadMulti(uintptr_t player, int* inProgress, int* marked)
+{
+    __try {
+        *inProgress = *reinterpret_cast<const volatile unsigned char*>(player + kMultiInProgressOff);
+        *marked = *reinterpret_cast<const volatile int*>(player + kMultiMarkedOff);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // Our release token is fresh: the set-state detour applied our release within kSnapMaxMs.
 bool TokenFresh(double now, LONG64* tokenOut)
 {
@@ -1051,6 +1168,15 @@ void __fastcall SetStateHook(void* ctrl, int s)
         float before = -1.0f;
         const bool ok = ZeroReleaseTime(reinterpret_cast<uintptr_t>(ctrl), &before);
         const double now = NowMs();
+        // Spec 2026-12-10: this release's MULTI flag (and LOCKED cleared) BEFORE the token - read now, while the game's release has
+        // not yet cleared +2850 (it does so itself, +DD1AD0).
+        const uintptr_t pl = reinterpret_cast<uintptr_t>(static_cast<void*>(g_localPlayer));
+        int inProg = -1, marked = -1;
+        const bool mOk = pl != 0 && ReadMulti(pl, &inProg, &marked);
+        const bool multi = mOk && throwable::IsMultiRelease(inProg, marked);
+        InterlockedExchange(&g_relMulti, multi ? 1 : 0);
+        InterlockedExchange(&g_relMarked, multi ? marked : 0);
+        InterlockedExchange(&g_relLocked, 0);
         if (ok) {
             g_relTokenCtrl = ctrl;
             InterlockedExchange64(&g_relTokenMs, static_cast<LONG64>(now));
@@ -1059,9 +1185,12 @@ void __fastcall SetStateHook(void* ctrl, int s)
         const LONG n = InterlockedIncrement(&g_nRelApplied);
         // [PROBE: THROWABLE] gate=throwable_hand_enable  site=HEADSET  log-only=no
         LOG("throwable: [THROWABLE] RELEASE APPLIED #%ld | ctrl %p state %d -> %d | release time [+0x60] %.3f -> %s | "
-            "thread %lu (pad thread %ld) | the object leaves on the controller's next update",
-            n, ctrl, prev, s, before, ok ? "0.000" : "*** FAULT - not written, the game's own timing stays ***",
-            GetCurrentThreadId(), static_cast<long>(g_padTid));
+            "multi-throw byte +2850 %d marked +2864 %d (%s) -> MULTI %s | thread %lu (pad thread %ld) | the object leaves on the "
+            "controller's next update",
+            n, ctrl, prev, s, before, ok ? "0.000" : "*** FAULT - not written, the game's own timing stays ***", inProg, marked,
+            mOk ? "read" : (pl ? "*** READ FAULTED ***" : "no local player published"),
+            multi ? "YES - every star of this release is left to the game" : "no", GetCurrentThreadId(),
+            static_cast<long>(g_padTid));
     } else {
         CountCall(g_stSetState, false);
         const LONG n = InterlockedIncrement(&g_nUnexpected);
@@ -1177,17 +1306,21 @@ void __fastcall LaunchHook(void* obj, const float* vel, const float* target)
 
 // ---- aim point +DBCCC0 (meleeCtrl, out, flag). Per frame from the melee update AND from the throw's +DD44A0. ----
 // COST when it is not the throw's call: one _ReturnAddress compare + the counter.
+// Spec 2026-12-10-star-lock-multithrow: a MULTI release is passed untouched (both callers); at the RELEASE caller (+DD244F) a type-40
+// throw of ours asks the original with a3 = 1 (the game's auto-aim slot 0 - the release itself passes the AutoHit byte, 0) and keeps
+// the target within kKeepTargetDeg of the hand's line (g_relLocked -> FlightHook keeps the game's arc).
 void* __fastcall AimPointHook(void* mc, float* out, char flag)
 {
     static const uintptr_t s_retRelease = ::dlvr::buildrva::Gd(kAimRetRelease);   // the loaded build's; resolved once
     static const uintptr_t s_retUpdate = ::dlvr::buildrva::Gd(kAimRetUpdate);
     const uintptr_t ra = reinterpret_cast<uintptr_t>(_ReturnAddress());
-    void* const res = g_origAimPoint(mc, out, flag);
-    const bool throwPath = ra == g_gd + s_retRelease || ra == g_gd + s_retUpdate;
+    const bool atRelease = ra == g_gd + s_retRelease;
+    const bool throwPath = atRelease || ra == g_gd + s_retUpdate;
     if (!throwPath) {
+        void* const r = g_origAimPoint(mc, out, flag);
         CountCall(g_stAim, false);
         InterlockedIncrement(&g_nAimNotThrow);
-        return res;
+        return r;
     }
     const uintptr_t player = reinterpret_cast<uintptr_t>(static_cast<void*>(g_localPlayer));
     const double now = NowMs();
@@ -1196,10 +1329,18 @@ void* __fastcall AimPointHook(void* mc, float* out, char flag)
     double age = -1.0;
     // No fresh release of ours: not ours, no line - this is every frame of a readied star (+DD44A0); the counters carry it.
     if (!TokenFresh(now, &token)) {
+        void* const r = g_origAimPoint(mc, out, flag);
         CountCall(g_stAim, false);
-        return res;
+        return r;
     }
-    static volatile LONG64 s_loggedToken = 0;   // one line per release (the per-frame caller repeats)
+    if (g_relMulti) {
+        // The game's multi branch does not call the aim point at the release; its per-frame caller may - left to the game.
+        void* const r = g_origAimPoint(mc, out, flag);
+        CountCall(g_stAim, false);
+        return r;
+    }
+    // One line per release per caller (the per-frame caller repeats; the release caller is the one that feeds the throw).
+    static volatile LONG64 s_loggedToken = 0, s_loggedRelToken = 0;
     // Ruling R19: our release IS fresh, so every refusal below is named once per release.
     const LONG selType = g_selType;
     const uintptr_t melee = player ? ReadPtr(player + kMeleeCtrlOff) : 0;
@@ -1220,10 +1361,13 @@ void* __fastcall AimPointHook(void* mc, float* out, char flag)
     }
     const float v[3] = { sv.x, sv.y, sv.z };
     const float speed = Len3(v);
+    // The game's own lock is asked for only at the release, for a throw (not a drop) that passed every check above.
+    const bool lockQuery = atRelease && !why && throwable::WantsLockQuery(speed, ThrowableParams());
+    void* const res = g_origAimPoint(mc, out, lockQuery ? static_cast<char>(1) : flag);
     if (!why && speed < 1e-3f) {
         why = "the hand's velocity is zero (a drop)";
     }
-    const bool sayIt = InterlockedExchange64(&s_loggedToken, token) != token;
+    const bool sayIt = InterlockedExchange64(atRelease ? &s_loggedRelToken : &s_loggedToken, token) != token;
     if (why) {
         CountCall(g_stAim, false);
         if (sayIt) {
@@ -1239,18 +1383,30 @@ void* __fastcall AimPointHook(void* mc, float* out, char flag)
     float dist = speed * kAimReachPerSpeed;
     dist = dist < kAimNearestM ? kAimNearestM : (dist > kAimFarthestM ? kAimFarthestM : dist);
     const float start[3] = { sp.x, sp.y, sp.z };
+    float deg = -1.0f;            // the game target's angle off the hand's line (-1 = no target / unreadable)
+    float w[3] = {};
     if (res) {
         // KEEP_TARGET: a locked target (out is then in ITS local space, +DBD1EC) within 12 deg of the hand's line stays.
-        float w[3] = {};
         if (TargetWorld(reinterpret_cast<uintptr_t>(res), out, w)) {
-            const float t[3] = { w[0] - start[0], w[1] - start[1], w[2] - start[2] };
-            const float tl = Len3(t);
-            const float c = tl > 1e-6f ? (t[0] * dir[0] + t[1] * dir[1] + t[2] * dir[2]) / tl : -1.0f;
-            const float deg = std::acos(c > 1.0f ? 1.0f : (c < -1.0f ? -1.0f : c)) * 57.2957795f;
-            if (deg <= kKeepTargetDeg) {
+            deg = throwable::LockAngleDeg(throwable::Vec3{ start[0], start[1], start[2] },
+                                          throwable::Vec3{ dir[0], dir[1], dir[2] }, throwable::Vec3{ w[0], w[1], w[2] });
+            if (throwable::KeepsLock(deg, kKeepTargetDeg)) {
                 CountCall(g_stAim, true);
                 InterlockedIncrement(&g_nAimKept);
-                if (sayIt) {
+                if (atRelease) {
+                    InterlockedExchange(&g_relLocked, 1);   // FlightHook keeps the game's arc onto it
+                    const LONG nk = InterlockedIncrement(&g_nLockKept);
+                    if (sayIt) {
+                        // [PROBE: THROWABLE] gate=throwable_hand_enable  site=HEADSET  log-only=no
+                        LOG("throwable: [THROWABLE] AIM LOCK (release) #%ld KEPT - the game's target %p is %.1f deg off the hand's "
+                            "line (<= %.0f), world (%.3f, %.3f, %.3f), %.2f m from the hand | the star flies the game's arc onto it "
+                            "| hand %.2f m/s | asked with a3 = 1 (the game passed %d) | thread %lu",
+                            nk, res, deg, kKeepTargetDeg, w[0], w[1], w[2],
+                            std::sqrt((w[0] - start[0]) * (w[0] - start[0]) + (w[1] - start[1]) * (w[1] - start[1]) +
+                                      (w[2] - start[2]) * (w[2] - start[2])),
+                            speed, static_cast<int>(flag), GetCurrentThreadId());
+                    }
+                } else if (sayIt) {
                     // [PROBE: THROWABLE] gate=throwable_hand_enable  site=HEADSET  log-only=no
                     LOG("throwable: [THROWABLE] AIM KEPT TARGET %p - %.1f deg off the hand's line (<= %.0f), world "
                         "(%.3f, %.3f, %.3f) | caller +%zX", res, deg, kKeepTargetDeg, w[0], w[1], w[2],
@@ -1267,6 +1423,19 @@ void* __fastcall AimPointHook(void* mc, float* out, char flag)
     out[2] = p[2];
     CountCall(g_stAim, true);
     InterlockedIncrement(&g_nAimOurs);
+    if (atRelease) {
+        const LONG nn = InterlockedIncrement(&g_nLockNot);
+        if (sayIt) {
+            // [PROBE: THROWABLE] gate=throwable_hand_enable  site=HEADSET  log-only=no
+            LOG("throwable: [THROWABLE] AIM LOCK (release) #%ld NOT KEPT - %s (target %p, %.1f deg, limit %.0f) | the star flies "
+                "the hand's line: point (%.3f, %.3f, %.3f), %.2f m along it (hand %.2f m/s) | asked %s | thread %lu",
+                nn, res ? (deg < 0.0f ? "the game's target point could not be read" : "the game's target is off the hand's line")
+                        : "the game had no target",
+                res, deg, kKeepTargetDeg, p[0], p[1], p[2], dist, speed,
+                lockQuery ? "with a3 = 1" : "*** NOT asked (a3 as the game passed) ***", GetCurrentThreadId());
+        }
+        return nullptr;
+    }
     if (sayIt) {
         // [PROBE: THROWABLE] gate=throwable_hand_enable  site=HEADSET  log-only=no
         LOG("throwable: [THROWABLE] AIM (ours) | game point (%.3f, %.3f, %.3f)%s target %p dropped -> (%.3f, %.3f, %.3f), "
@@ -1333,13 +1502,113 @@ bool DropVelSet(uintptr_t obj, const float v[3])
     }
 }
 
+// The GRIP melee throw's flight (plan 2026-12-11 Task 5, trace 20261211_1300_gripthrow_flight; spec §6.3). Reached from FlightHook
+// only while g_gripTrackMs is set and the stars' token is not fresh. The local player's first computing step within kGripTrackMs is the
+// grip-thrown weapon: handed to the catch ALWAYS; the hand's velocity (unchanged - spec G1) only when the shared snapshot is the grip
+// let-go's, <= 300 ms old, and the hand's start lies within 1.0 m of the game's spawn. Otherwise the game's own flight, named.
+// COST: as the stars' branch - three pointer reads + compares per step while tracking; once per throw two position reads, one
+// SetWorldPosition, three velocity vcalls, WeaponCatchTrack, one line.
+void GripFlight(void* obj, char again, double now)
+{
+    const LONG64 gt = g_gripTrackMs;
+    const uintptr_t o = reinterpret_cast<uintptr_t>(obj);
+    const uintptr_t player = reinterpret_cast<uintptr_t>(static_cast<void*>(g_localPlayer));
+    uintptr_t thrower = 0;
+    int computes = 0;
+    if (gt == 0 || now - static_cast<double>(gt) > kGripTrackMs || !obj || !ReadDrop(o, again, &thrower, &computes) ||
+        player == 0 || thrower != player || !computes) {
+        // Not the grip-thrown weapon's computing step (or tracking expired - the pad poll names that).
+        g_origFlight(obj, again);
+        return;
+    }
+    if (InterlockedCompareExchange64(&g_gripTrackMs, 0, gt) != gt) {   // one item per throw
+        g_origFlight(obj, again);
+        return;
+    }
+    const bool rope = g_gripRope != 0;
+    WeaponCatchTrack(obj, rope);
+    throwable::Vec3 sp{}, sv{};
+    double snapT = 0.0;
+    const bool snapOk = SnapshotReadAt(sp, sv, snapT);
+    const double gripT = BitsToMs(g_gripSnapBits);
+    const double age = now - snapT;
+    const float hv[3] = { sv.x, sv.y, sv.z };
+    const float hs = Len3(hv);
+    const char* why = nullptr;
+    if (!snapOk) {
+        why = "no valid let-go snapshot (named in its LET-GO SNAPSHOT line; throwable_hand_enable=1 takes it)";
+    } else if (snapT != gripT) {
+        why = "the latest let-go snapshot is not the grip's (a throwable's release took it, or no grip let-go was snapped)";
+    } else if (age < 0.0 || age > kSnapMaxMs) {
+        why = "the grip let-go snapshot is older than 300 ms";
+    } else if (!std::isfinite(hs) || hs < ThrowableStillSpeed) {
+        why = "no hand motion measured in the let-go snapshot";
+    }
+    const float k = hs > 1e-6f ? kStartAheadM / hs : 0.0f;
+    const float start[3] = { sp.x + hv[0] * k, sp.y + hv[1] * k, sp.z + hv[2] * k };
+    float gamePos[3] = {};
+    const bool posOk = ReadObjPos(o, gamePos);
+    const float gx = start[0] - gamePos[0], gy = start[1] - gamePos[1], gz = start[2] - gamePos[2];
+    const float gap = std::sqrt(gx * gx + gy * gy + gz * gz);
+    if (!why && !posOk) {
+        why = "the object's position read (vfunc +624) FAULTED";
+    } else if (!why && gap > kMaxStartGapM) {
+        why = "the hand's start is more than 1.0 m from the game's spawn point (wrong world frame?) - no move, no velocity";
+    }
+    if (why) {
+        CountCall(g_stFlight, false);
+        const LONG n = InterlockedIncrement(&g_nGripRefused);
+        g_origFlight(obj, again);
+        float gv[3] = {};
+        const bool gvOk = DropVelGet(o, gv);
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("throwable: [GRIPTHROW] GRIP FLIGHT REFUSED #%ld - %s | obj %p rope %d | handed to the catch | snapshot %s age %.0f ms | "
+            "hand |%.2f| m/s | game spawn %s (%.3f, %.3f, %.3f) vs hand start (%.3f, %.3f, %.3f) gap %.3f m | the game's flight: "
+            "velocity %s (%.3f, %.3f, %.3f) |%.2f| m/s | thread %lu",
+            n, why, obj, rope ? 1 : 0, snapOk ? "valid" : "NOT VALID", age, hs, posOk ? "read" : "UNREAD", gamePos[0], gamePos[1],
+            gamePos[2], start[0], start[1], start[2], gap, gvOk ? "read" : "*** FAULT ***", gv[0], gv[1], gv[2], Len3(gv),
+            GetCurrentThreadId());
+        return;
+    }
+    const bool moved = MoveObject(o, start);
+    float back1[3] = {};
+    const bool b1 = ReadObjPos(o, back1);
+    g_origFlight(obj, again);
+    float gv[3] = {};
+    const bool gvOk = DropVelGet(o, gv);
+    // fix list 6b (trace 20261211_2010, Jay "Game speed, forward only"): a FORWARD grip throw (below 45 deg up) flies at the game's own
+    // throw speed along the hand's direction; a steeper (catch) throw keeps the hand's speed. One asin, once per throw.
+    const gripspeed::Out gs = gripspeed::Apply(hv, gvOk ? Len3(gv) : 0.0f);
+    const bool setOk = DropVelSet(o, gs.v);
+    float back2[3] = {};
+    const bool b2 = DropVelGet(o, back2);
+    const float e1x = back1[0] - start[0], e1y = back1[1] - start[1], e1z = back1[2] - start[2];
+    CountCall(g_stFlight, true);
+    const LONG n = InterlockedIncrement(&g_nGripFlight);
+    // 1.2 (trace 20261213_2130): the per-throw GRIP FLIGHT line only when a read / write in it FAULTED
+    if (!gvOk || !setOk || !moved || !b1 || !b2) {
+    // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+    LOG("throwable: [GRIPTHROW] GRIP FLIGHT #%ld (ours) | obj %p rope %d | handed to the catch | game velocity %s (%.3f, %.3f, %.3f) "
+        "|%.2f| m/s | hand (%.3f, %.3f, %.3f) |%.2f| m/s, elevation %.1f deg -> %s |%.2f| m/s%s | game spawn (%.3f, %.3f, %.3f) -> "
+        "start (%.3f, %.3f, %.3f), "
+        "%.3f m away%s, READ BACK %s off %.3f m | velocity READ BACK %s (%.3f, %.3f, %.3f) | snapshot age %.0f ms | thread %lu",
+        n, obj, rope ? 1 : 0, gvOk ? "read" : "*** FAULT ***", gv[0], gv[1], gv[2], Len3(gv), hv[0], hv[1], hv[2], hs, gs.elevDeg,
+        gs.raised ? "FORWARD: thrown at the game's speed" : gs.forward ? "FORWARD but the game's speed did not read: the hand's speed"
+                                                                       : "UP (a catch throw): thrown at the hand's speed",
+        Len3(gs.v), setOk ? "" : " *** SetLinearVel FAULTED ***", gamePos[0], gamePos[1], gamePos[2], start[0], start[1], start[2], gap,
+        moved ? "" : " *** SetWorldPosition FAULTED - not moved ***", b1 ? "read" : "*** FAULT ***",
+        std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z), b2 ? "read" : "*** FAULT ***", back2[0], back2[1], back2[2], age,
+        GetCurrentThreadId());
+    }
+}
+
 // COST, the fast path (every physics step of every DroppedItem): one bool load and one volatile 64-bit load - no release
 // token (the normal case) or the switch off = straight to the original. Past it (a token set, <= 300 ms after OUR RT
 // let-go of a throw): one QPC read, three pointer reads + three compares; the type vcall only for the local player's
 // object that will compute. Ours: two position reads, one SetWorldPosition, three velocity vcalls, one log line.
 void __fastcall FlightHook(void* obj, char again)
 {
-    if (!ThrowableStarHandVelocity || g_relTokenMs == 0) {
+    if (!ThrowableStarHandVelocity || (g_relTokenMs == 0 && g_gripTrackMs == 0)) {   // + one 64-bit load (the grip throw)
         g_origFlight(obj, again);
         return;
     }
@@ -1347,6 +1616,10 @@ void __fastcall FlightHook(void* obj, char again)
     const double now = NowMs();
     LONG64 token = 0;
     if (!TokenFresh(now, &token)) {
+        if (g_gripTrackMs != 0) {   // a grip melee throw is being watched (plan 2026-12-11 Task 5)
+            GripFlight(obj, again, now);
+            return;
+        }
         g_origFlight(obj, again);
         return;
     }
@@ -1359,6 +1632,18 @@ void __fastcall FlightHook(void* obj, char again)
         return;
     }
     const int type = ReadDropType(o);
+    if (type == kTypeThrowingStar && g_relMulti) {
+        // Spec 2026-12-10: a Multithrow release is the game's - this star and every later one of it (token cleared -> fast path).
+        InterlockedExchange64(&g_relTokenMs, 0);
+        CountCall(g_stFlight, false);
+        const LONG n = InterlockedIncrement(&g_nMulti);
+        // [PROBE: THROWABLE] gate=throwable_star_hand_velocity  site=HEADSET  log-only=no
+        LOG("throwable: [THROWABLE] STAR FLIGHT MULTI #%ld - a Multithrow release (%ld marked): the game's own start, flight and "
+            "target for every star of it | obj %p | thread %lu",
+            n, static_cast<long>(g_relMarked), obj, GetCurrentThreadId());
+        g_origFlight(obj, again);
+        return;
+    }
     throwable::Vec3 sp{}, sv{};
     double age = -1.0;
     const bool snapOk = ThrowableReleaseSnapshot(sp, sv, age);
@@ -1415,6 +1700,22 @@ void __fastcall FlightHook(void* obj, char again)
             "|%.3f| m/s - not overridden (the start WAS moved: %s) | obj %p | thread %lu",
             n, gvOk ? "is zero / not finite" : "read FAULTED", gv[0], gv[1], gv[2], gameSpeed,
             moved ? "yes" : "NO, SetWorldPosition FAULTED", obj, GetCurrentThreadId());
+        return;
+    }
+    if (g_relLocked) {
+        // Spec 2026-12-10: AimPointHook kept the game's target at the release - the game's arc (computed just now from the hand's
+        // start to the target point) stays; no hand velocity.
+        CountCall(g_stFlight, true);
+        const LONG n = InterlockedIncrement(&g_nFlightOurs);
+        const float hv0[3] = { sv.x, sv.y, sv.z };
+        const float e0x = back1[0] - start[0], e0y = back1[1] - start[1], e0z = back1[2] - start[2];
+        // [PROBE: THROWABLE] gate=throwable_star_hand_velocity  site=HEADSET  log-only=no
+        LOG("throwable: [THROWABLE] STAR FLIGHT LOCKED #%ld - the game's arc onto its target kept | obj %p | game velocity (%.3f, "
+            "%.3f, %.3f) |%.2f| m/s | hand |%.2f| m/s (not used) | game spawn (%.3f, %.3f, %.3f) -> start (%.3f, %.3f, %.3f), %.3f m "
+            "away%s, READ BACK %s off %.3f m | snapshot age %.0f ms | thread %lu",
+            n, obj, gv[0], gv[1], gv[2], gameSpeed, Len3(hv0), gamePos[0], gamePos[1], gamePos[2], start[0], start[1], start[2],
+            gap, moved ? "" : " *** SetWorldPosition FAULTED - not moved ***", b1 ? "read" : "*** FAULT ***",
+            std::sqrt(e0x * e0x + e0y * e0y + e0z * e0z), age, GetCurrentThreadId());
         return;
     }
     const throwable::Vec3 tv = throwable::ThrownVelocity(sv, gameSpeed, prm);
@@ -1760,6 +2061,26 @@ bool ThrowableReleaseSnapshot(throwable::Vec3& posWorld, throwable::Vec3& velWor
         return true;
     }
     return false;
+}
+
+void ThrowableGripSnapshotRequest(bool /*logIt - its LET-GO SNAPSHOT line was cut for 1.2, trace 20261213_2130*/)
+{
+    g_gripSnapWant = true;
+}
+
+void ThrowableGripLetGo(bool rope)
+{
+    const LONG n = InterlockedIncrement(&g_nGripLetGo);
+    if (!ThrowableStarHandVelocity || !g_flightLive || !ThrowableHandEnable) {
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("throwable: [GRIPTHROW] LET-GO #%ld NOT WATCHED - the flight detour is %s (throwable_star_hand_velocity=%d, "
+            "throwable_hand_enable=%d): the game's own flight, no hand velocity, nothing handed to the catch",
+            n, g_flightLive ? "live" : "NOT LIVE", ThrowableStarHandVelocity ? 1 : 0, ThrowableHandEnable ? 1 : 0);
+        return;
+    }
+    InterlockedExchange(&g_gripRope, rope ? 1 : 0);
+    const double now = NowMs();
+    InterlockedExchange64(&g_gripTrackMs, static_cast<LONG64>(now));   // (the LET-GO WATCHED line cut for 1.2, trace 20261213_2130)
 }
 
 void* ThrowableLocalCtrl()

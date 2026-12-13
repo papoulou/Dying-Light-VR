@@ -2,7 +2,11 @@
 
 ![Dying Light VR Mod Launcher — sunset over the rooftops of Harran](assets/branding/banner.png)
 
-**Experience Harran like never before.**
+**[Download the Windows x64 launcher v2.5.0](https://github.com/papoulou/Dying-Light-VR/releases/download/portable-v2.5.0/Dying-Light-VR-Portable-V2.5.0.exe)**
+
+Based on [bymodify-ux's Dying Light VR v1.2](https://github.com/bymodify-ux/Dying-Light-VR/releases/tag/v1.2). This edition combines the updated VR controls and objective markers with DXVK, OpenXR and per-eye anti-aliasing. The launcher includes all mod files and supports French and English.
+
+**Upgrading from 2.4.1?** Close the game, run the new EXE and confirm installation in your existing Steam folder. Keep the backup folder in place. Tested in single-player on Quest 3 with Virtual Desktop. Co-op compatibility is unverified.
 
 *One launcher. One installation. Full immersion.*
 

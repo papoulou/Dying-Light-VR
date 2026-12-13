@@ -1291,8 +1291,49 @@ static void pole_jump_and_bottom_release_every_hold()
     CHECK(o.heldMask == 0 && o.releaseReason[0] == ReleaseReason::PoleBottom && !o.launchValid);
 }
 
+// trace 20261210_1104: the game's falling wind loop (+C8A560) is silenced only while a climbing hand holds, on THAT player's vis.
+static void fall_wind_silenced_only_on_a_held_player()
+{
+    const uintptr_t me = 0x1000, other = 0x2000;
+    CHECK(FallWindSilenced(1, me, me));          // left hand holds
+    CHECK(FallWindSilenced(2, me, me));          // right hand holds
+    CHECK(FallWindSilenced(3, me, me));          // both
+    CHECK(!FallWindSilenced(0, me, me));         // no hand: the game's own falling check runs
+    CHECK(!FallWindSilenced(4, me, me));         // a bit outside the two controller bits is not a hold
+    CHECK(!FallWindSilenced(1, other, me));      // another player's vis (a co-op partner) is never silenced
+    CHECK(!FallWindSilenced(1, 0, 0));           // unread player / nothing published
+    CHECK(!FallWindSilenced(1, me, 0));
+}
+
+// The game's own "not falling" branch (+C8A560 :41-51), field for field and in its order.
+static void fall_wind_stop_is_the_games_branch()
+{
+    int stopped[4] = {}; int n = 0;
+    auto stop = [&](int h) { if (n < 4) stopped[n] = h; ++n; };
+    FallWindFields f; f.started = 1; f.wind = 7; f.other = 9;
+    CHECK(FallWindStop(f, 24, stop) == 2);       // LogicJump (our launch type): both stopped
+    CHECK(n == 2 && stopped[0] == 7 && stopped[1] == 9);   // the wind first, then the other - the game's order
+    CHECK(f.started == 0 && f.wind == 0 && f.other == 0);
+    n = 0; f = FallWindFields{}; f.started = 1; f.wind = 7; f.other = 9;
+    CHECK(FallWindStop(f, 4, stop) == 1);        // jump type 4 (Jump_Loop): the game keeps the other sound
+    CHECK(n == 1 && stopped[0] == 7);
+    CHECK(f.started == 0 && f.wind == 0 && f.other == 9);
+    n = 0; f = FallWindFields{}; f.started = 0; f.wind = 0; f.other = 0;
+    CHECK(FallWindStop(f, 0, stop) == 0 && n == 0);   // nothing playing: nothing stopped
+    n = 0; f = FallWindFields{}; f.started = 1; f.wind = -1; f.other = -5;
+    CHECK(FallWindStop(f, 0, stop) == 0 && n == 0);   // the game stops only a handle > 0
+    CHECK(f.started == 0 && f.wind == 0 && f.other == -5);   // ...but zeroes the wind handle and keeps an unstopped other
+    // deliberate miss: the WRONG expectation (type 4 stopping both) must evaluate false, or these checks prove nothing
+    n = 0; f = FallWindFields{}; f.started = 1; f.wind = 7; f.other = 9;
+    const bool wrongHolds = FallWindStop(f, 4, stop) == 2;
+    CHECK(!wrongHolds);
+    CHECK(!FallWindSilenced(1, 0x2000, 0x1000) && FallWindSilenced(1, 0x1000, 0x1000));   // the player test can tell two players apart
+}
+
 int main()
 {
+    fall_wind_silenced_only_on_a_held_player();
+    fall_wind_stop_is_the_games_branch();
     pole_candidate_validates();
     pole_hold_has_no_wall_or_edge();
     pole_slide_moves_the_anchor_and_the_body();

@@ -59,8 +59,17 @@ extern float HolsterLChestCenterX;   // holster_lchest_center_x - body frame, me
 extern float HolsterLChestCenterY;   // holster_lchest_center_y
 extern float HolsterLChestCenterZ;   // holster_lchest_center_z (+Z behind, so the front is -)
 extern float HolsterLChestRadius;    // holster_lchest_radius
-// True while the LEFT grip is held inside the left-hip zone (the pouch press). Any thread. COST: one volatile read.
+// True while the LEFT grip is held inside the left-hip zone (the pouch press) - the RIGHT grip at the right hip while the sides are
+// swapped (HolstersFlipped). Any thread. COST: one volatile read.
 bool HolsterLeftPouchHeld();
+
+// F5b stage 3 build 1 (trace docs/traces/20261212_1240_f5b3_holster_flip.md): while a GUN is wielded in the LEFT hand the holsters swap
+// sides - left hand: weapon switch (left shoulder), item swap (left hip); right hand: ammo (right hip), heal (right chest), torch (right
+// temple). HolsterFlipPoll: pad thread, once per poll AFTER both polls; a press or a wheel going on ends on the side it started, a
+// holster being placed keeps the normal layout. While swapped HolsterPoll reads the LEFT grip and HolsterLeftPoll the RIGHT one, so the
+// caller swaps their suppress / owns results. HolstersFlipped: any thread, one load.
+void HolsterFlipPoll();
+bool HolstersFlipped();
 
 // The crossbow's left-shoulder TAKE zone (plan 2026-11-03-manual-reload-crossbow Task 4): the right-shoulder zone mirrored in x for
 // the LEFT hand (holster_center_x negated, the same y / z / radius, the shoulder's frame and enter / leave hysteresis - no new key).

@@ -79,7 +79,7 @@ public partial class MainWindow : Window
         Detect.Click += (_,_)=>{Dismiss();Locate();};
         Browse.Click += async (_,_)=>await Safe(Pick);
         OpenFolder.Click += async (_,_)=>await Safe(()=>Start(game.root));
-        About.Click += (_,_)=>Dialog("Dying Light VR  /  2.4.1",Lang.T("Mod de bymodify-ux v1.1 • GPL v3\nDXVK 3.2.1 • Deux passes SMAA spatial ou DLSS K/M • Biais −1\nFiltrage 16× • Bloom et miroir désactivés.\n\nProfil Steam pour NVIDIA RTX avec OpenXR. Connectez votre casque avant de lancer le jeu. Ce pack ne contient ni OFXR ni génération d’images.","Mod by bymodify-ux v1.1 • GPL v3\nDXVK 3.2.1 • Two spatial SMAA passes or DLSS K/M • Bias −1\n16× filtering • Bloom and desktop mirror off.\n\nSteam profile for NVIDIA RTX and OpenXR. Connect your headset before starting the game. This package does not include OFXR or frame generation."));
+        About.Click += (_,_)=>Dialog("Dying Light VR  /  2.5.0",Lang.T("Mod de bymodify-ux v1.1 • GPL v3\nDXVK 3.2.1 • Deux passes SMAA spatial ou DLSS K/M • Biais −1\nFiltrage 16× • Bloom et miroir désactivés.\n\nProfil Steam pour NVIDIA RTX avec OpenXR. Connectez votre casque avant de lancer le jeu. Ce pack ne contient ni OFXR ni génération d’images.","Mod by bymodify-ux v1.1 • GPL v3\nDXVK 3.2.1 • Two spatial SMAA passes or DLSS K/M • Bias −1\n16× filtering • Bloom and desktop mirror off.\n\nSteam profile for NVIDIA RTX and OpenXR. Connect your headset before starting the game. This package does not include OFXR or frame generation."));
         Tools.Click += (_,_)=>Dialog(Lang.T("Outils du lanceur","Launcher tools"), Lang.T("Les sauvegardes sont conservées dans le dossier .dlvr-portable-22 du jeu.","Backups are stored in the .dlvr-portable-22 folder inside the game directory."),tools:true);
         Redist.Click += (_,_)=>Dialog("Microsoft Visual C++ x64",Lang.T("Ouvrir l’installateur Microsoft intégré au pack ? Windows peut demander votre autorisation.","Open the bundled Microsoft installer? Windows may ask for permission."),async ()=>{
             var temp=Directory.CreateTempSubdirectory("DLVR-");
@@ -154,7 +154,8 @@ public partial class MainWindow : Window
         ToolTip.SetTip(Caption7,Lang.T("Échelle du rendu par œil","Render scale per eye"));
         ToolTip.SetTip(Less,Lang.T("Réduire de 5 points","Decrease by 5 points"));
         ToolTip.SetTip(More,Lang.T("Augmenter de 5 points","Increase by 5 points"));
-        Caption13.Text=Lang.T("OPENXR   /   STÉRÉO   /   V2.4.1","OPENXR   /   STEREO   /   V2.4.1");
+        BaseLabel.Text=Lang.T("MOD DE BASE","BASE MOD");
+        Caption13.Text=Lang.T("OPENXR   /   STÉRÉO   /   V2.5.0","OPENXR   /   STEREO   /   V2.5.0");
         ToolTip.SetTip(Preset,Lang.T("Mod et profil NVIDIA de Dying Light","Mod and NVIDIA profile for Dying Light"));
         Caption16.Text=Lang.T("Alternance des yeux","Alternate eye rendering");
         ToolTip.SetTip(Afw,Lang.T("Reconstruire la vue opposée à chaque image","Reconstruct the other view on each frame"));
@@ -200,9 +201,10 @@ public partial class MainWindow : Window
         LoadGame(folder);
     }
     bool Ready()=>game!=null && !Pending && Deploy.Digest(game.Target(Deploy.Core))==Deploy.Stable
-        && Deploy.Digest(game.Target("xinput1_3.dll"))=="7268a5dd63f9091675e406a51a01ddc810411de3d3ef4a4448f075e62c1151af"
-        && Deploy.Digest(game.Target("DW/Data3.pak"))=="1eb440344b31cdef690c4bf86e4027282111baec1388399e87ca31ced5006332"
-        && Deploy.Digest(game.Target("dlvr/dxvk/ngx/dlvr_lab.dll"))=="bbfbef9bc5ab60e9395ad373c6e93cd819dce6b633bb8496d81afda65915a386"
+        && Deploy.Digest(game.Target("xinput1_3.dll"))=="fdb388ff2de8a01f1ed0db91c0f85324d05e0d294ada898e51f02f9e16fd1341"
+        && Deploy.Digest(game.Target("DW/Data3.pak"))=="13d6db08e7811c5b098a113ad4aaf60ebe205ead6d101d126f57b559bfcadb44"
+        && Deploy.Digest(game.Target("dlvr/dxvk/ngx/dlvr_lab.dll"))=="5e66f36f0fe249f41f06ac8f8ec2a5ad5cca61e8c4c13f85654b9ecf61ffa6e0"
+        && Deploy.Base12.All(x=>Deploy.Digest(game.Target(x.Key))==x.Value)
         && new[]{"dlvr/dxvk/d3d11.dll","dlvr/dxvk/dxgi.dll","dlvr/dxvk/ngx/DLVR.json","dlvr/dxvk/ngx/dlvr_lab.dll","dlvr/dlss_mip_bias.txt","dlvr/fxaa_strength.txt","xinput1_3.dll","DW/Data3.pak","nvngx_dlss.dll",Deploy.Config}.All(k=>File.Exists(game.Target(k))) && File.Exists(game.video);
     void LoadGame(string path)
     {

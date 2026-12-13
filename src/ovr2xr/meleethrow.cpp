@@ -14,12 +14,15 @@
 #include "swing.h"
 #include "swing_logic.h"
 #include "throwable.h"      // ThrowableBusy - ruling R24
+#include "weaponhold.h"     // WeaponHoldArm / WeaponHoldTick - the hands stay empty after a throw (trace 20261211_1250)
+#include "weaponcatch.h"    // WeaponHandLeft - the left-hand wield's controller and rope target (step 2, trace 20261211_1530)
 
 #include <windows.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>   // memcmp - the rope operands' context check
 
 #include "../common/buildrva.h"   // the throw's EGL rvas on the Epic build (tier 2)
 #include "../common/log.h"
@@ -49,6 +52,15 @@ float ThrowReleaseSpeed = 2.0f;
 // [DEP: throw_swing_holdoff_ms] required-for=the swing mute after a throw (ThrowSwingHoldoffMs). tree=INERT at
 //      throw_enable=0.
 float ThrowSwingHoldoffMs = 300.0f;
+// [DEP: weapon_throw_grip] required-for=the GRIP throw (WeaponThrowGrip) - plan 2026-12-11-weapon-throw-catch Task 4, spec §6.1 / §6.5:
+//      squeeze the right grip with a drawn melee weapon (a press no other grip consumer owned at its start), let go at or above
+//      throw_release_speed -> the game's own melee throw (the RT throw's calls); slower -> cancel. tree=INERT at 0:
+//      GripThrowPressPoll returns at its first line (the press publish stays 0) and the machine's grip source is off
+//      (Params.gripEnable false). DEPENDS ON throw_enable (ThrowFrame returns at its first line without it) and everything the RT
+//      throw needs (melee_swing_mode >= 1, melee_r2_suppress=1 - ThrowTick names them). HEADSET only.
+//      LOCKED ON 2026-12-13 (trace 20261213_1805; Jay: "Weapon throw grip is the new compiled default. It's not an option for players to
+//      turn on or off"): S_BOOL_LOCKED - never drawn, the file value never read. It is now the ONLY melee throw (the RT throw is off).
+bool  WeaponThrowGrip = true;
 
 namespace {
 
@@ -93,10 +105,79 @@ mthrow::FastTracker g_fast;        // fast release: armed by a THROW the game ac
 double g_fastLetGoMs = 0.0;        // tMs of that THROW
 long   g_fastN = 0;                // THROWs the fast release was armed for
 
+// Grip throw (plan 2026-12-11 Task 4). [LOADBEARING: grip throw press verdict] (weapon_throw_grip) written ONLY by GripThrowPressPoll
+//      on the pad thread, once per press when its verdict is final: (id << 1) | free. ThrowFrame (game thread) feeds it to the machine,
+//      which arms a grip throw only on a free press with the weapon in hand - without it every press (a holster draw, an item grab,
+//      a climb) could ready a throw. COST: one 64-bit atomic read per throw frame.
+volatile LONG64 g_gripPress = 0;
+// Pad thread only (GripThrowPressPoll).
+bool     g_gpDown = false;          // the grip's hysteresis on the pad thread
+bool     g_gpPending = false;       // a press whose verdict waits on loot's limb query
+bool     g_gpCurFree = false;       // the press now down was published free (Task 5: its let-go snapshot logs a line)
+unsigned g_gpId = 0;
+long     g_gpOwnedSaid[kGripOwnerCount] = {};
+bool     g_gpFirstSaid = false;
+const char* const kGripOwnerName[kGripOwnerCount] = {
+    "none", "a menu / lockpick / the mod menu / the calibration screen", "climbing", "a holster zone",
+    "a lid / item / fuse / switch in reach", "loot by hand", "the camouflage block (infected corpse)", "the enemy push / grab",
+    "an item carried in the right hand", "the two-handed melee hold", "a body held in the right hand", "the wrist HUD placement",
+    "a holster placement" };
+
 // Read by ThrowViewPhase on the render thread.
 volatile LONG      g_viewPhase = 0;          // 0 none, 1 ready, 2 release
 volatile ULONGLONG g_viewReleaseEnd = 0;
 volatile ULONGLONG g_lastFrameTick = 0;
+
+// ---- STEP 2 W5: THE ROPE RETURNS TO THE THROWING HAND (trace 20261211_1530; ENGINE_ARCHITECTURE R15b / R16) ----
+// The Van Crane rope's pull-back finds its target by name, "R_Hand", in exactly two places (OUR gamedll 97046bba): `lea rdx` at
+// +6E5F5A (in +6E58D0, the pull-back + the 0.30 m completion) and at +6E90F3 (in +6E8EB0, the pull start). "L_Hand" is at +15A1078
+// and the game's own +BFCC10:271 looks it up on the player model for both hands. At a THROW the two disp32 operands point at the
+// throwing hand's name - rewritten only on a change (PatchGameBytes: verified, threads suspended). Steam bytes only: any mismatch =
+// REFUSED, named once, nothing written. Game thread (the Throw event). COST: none until a throw changes hands.
+constexpr uintptr_t     kRopeSite[2] = { 0x6E5F5A, 0x6E90F3 };
+constexpr unsigned char kRopeDispR[2][4] = { { 0xBB, 0x92, 0xE5, 0x00 }, { 0x22, 0x61, 0xE5, 0x00 } };   // -> "R_Hand" +153F21C
+constexpr unsigned char kRopeDispL[2][4] = { { 0x17, 0xB1, 0xEB, 0x00 }, { 0x7E, 0x7F, 0xEB, 0x00 } };   // -> "L_Hand" +15A1078
+int g_ropeLeft = 0;          // game thread: 0 = the game's "R_Hand", 1 = "L_Hand", -1 = refused (never retried)
+
+bool RopeContextOk(uintptr_t g)
+{
+    __try {
+        const unsigned char lea[3] = { 0x48, 0x8D, 0x15 };
+        for (int s = 0; s < 2; ++s) {
+            if (memcmp(reinterpret_cast<const void*>(g + kRopeSite[s]), lea, 3) != 0) { return false; }
+        }
+        return memcmp(reinterpret_cast<const void*>(g + 0x153F21C), "R_Hand", 7) == 0 &&
+               memcmp(reinterpret_cast<const void*>(g + 0x15A1078), "L_Hand", 7) == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void RopeHandFor(bool left)
+{
+    const int want = left ? 1 : 0;
+    if (g_ropeLeft < 0 || g_ropeLeft == want) { return; }
+    const uintptr_t g = reinterpret_cast<uintptr_t>(GetModuleHandleA("gamedll_x64_rwdi.dll"));
+    const bool ctx = g && RopeContextOk(g);
+    const unsigned char (*from)[4] = left ? kRopeDispR : kRopeDispL;
+    const unsigned char (*to)[4] = left ? kRopeDispL : kRopeDispR;
+    int a0 = 0, a1 = 0;
+    const bool ok0 = ctx && PatchGameBytes(g + kRopeSite[0] + 3, from[0], to[0], 4, &a0);
+    const bool ok1 = ok0 && PatchGameBytes(g + kRopeSite[1] + 3, from[1], to[1], 4, &a1);
+    bool undone = false;
+    if (ok0 && !ok1) { undone = PatchGameBytes(g + kRopeSite[0] + 3, to[0], from[0], 4, &a0); }   // never half-patched
+    if (ok0 && ok1) {
+        g_ropeLeft = want;
+    } else {
+        g_ropeLeft = -1;
+    }
+    if (!(ok0 && ok1)) {   // 1.2 (trace 20261213_2130): only the REFUSED line - the per-wield SET line cut
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("meleethrow: [GRIPTHROW] ROPE TARGET *** REFUSED (never retried this session) *** - +6E5F5A / +6E90F3 lea -> \"%s\" | context "
+            "%s | site 1 %s, site 2 %s%s", left ? "L_Hand" : "R_Hand",
+            ctx ? "verified" : "*** MISMATCH (not the Steam build's bytes, or unreadable) ***", ok0 ? "written" : "not written",
+            ok1 ? "written" : "not written", (ok0 && !ok1) ? (undone ? " | site 1 put back" : " | *** site 1 COULD NOT be put back ***") : "");
+    }
+}
 
 bool FlagOf(void* self)
 {
@@ -241,14 +322,26 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
     // Physical breakout (plan 2026-10-24-physical-breakout, Build constants (e)): the same while a zombie holds the player - a shove
     // must not ready a throw. breakout_physical=0 -> always false. COST: one volatile load.
     if (BreakoutPlayerGrabbed()) { in.meleeInHand = false; }
+    // The throw hold (fix list F2, trace 20261211_1420): a non-rope throw was accepted and the game has not removed the thrown weapon
+    // yet - it still counts as "in hand" while it is in the air (RUN GT2 #34 / #39 / #53: a press then readied a second game throw).
+    // Fed as "no melee in hand", as above: a press begun now is never usable (its latch is taken on its first frame), so the catch press
+    // never throws. COST: one shared SRW lock.
+    if (WeaponHoldArmed()) { in.meleeInHand = false; }   // (its once-per-throw IN THE AIR line cut for 1.2, trace 20261213_2130)
     // The settings menu / the calibration screen (plan 2026-10-30-holster-place-by-hand Task 3 step 2a; Jay 2026-10-30: "Block it
     // while the menu is up"): the right trigger there works the menu or places a holster - it must not ready a throw. Fed as "no
     // melee in hand", as above, so a READY already open ends as the machine's own CANCEL (no melee). COST: two calls, two loads
     // (OverlayVisible's g.visible is a plain bool, CalibScreenActive's g_open a volatile).
     if (OverlayVisible() || CalibScreenActive()) { in.meleeInHand = false; }
-    float trig = 0.0f;
-    in.triggerOk = GetControllerTrigger(kRightHand, trig);
-    in.trigger = trig;
+    // step 2 W5 (trace 20261211_1530): the WEAPON hand's grip (the left while hand 0's weapon is drawn in the left). gripPos and the
+    // velocity already come from the swing detector's weapon-hand sample. One load.
+    // THE RT THROW IS OFF (trace 20261213_1805; Jay 2026-12-13: "Just have RT Throw switch off then" - superseded by the grip throw from
+    // both hands): the trigger is never read here, for either hand - fed as unreadable = let go, never a throw (meleethrow_logic.h:99-101,
+    // the path the left hand already took). The machine's trigger source stays in meleethrow_logic.h, never armed from here. RT with a
+    // melee weapon now does nothing (MeleeR2Filter zeroes the game's R2).
+    const bool weaponLeft = WeaponHandLeft();
+    const Hand weaponHand = weaponLeft ? kLeftHand : kRightHand;
+    in.triggerOk = false;
+    in.trigger = 0.0f;
     in.poseOk = poseOk;
     if (poseOk) {
         const holster::Vec3 local = holster::LocalOffset({ headPos[0], headPos[1], headPos[2] }, headQ[0], headQ[1],
@@ -258,9 +351,21 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
             const swing::Vec3 hy = swing::InHeadYawFrame(headQ[0], headQ[1], headQ[2], headQ[3], { vx, vy, vz });
             in.fwdValid = true;
             in.fwdSpeed = -hy.z;   // head-yaw frame: -Z is ahead (swing_logic.h:52)
+            in.upSpeed = hy.y;     // +Y up - the GRIP let-go counts forward OR up (trace 20261211_1250)
         }
     }
     in.flag = FlagOf(self);
+    // Grip throw (plan 2026-12-11 Task 4): the RAW squeeze (the pad poll's ControllerGripInputScope mask is a pad-thread-only global -
+    // ownership is the press verdict's job, g_gripPress) and the pad thread's verdict on the current press. COST: one squeeze read,
+    // one 64-bit atomic read.
+    {
+        float sq = 0.0f;
+        in.gripOk = GetControllerSqueezeRaw(weaponHand, sq);
+        in.grip = sq;
+        const LONG64 gp = InterlockedCompareExchange64(&g_gripPress, 0, 0);
+        in.gripPressId = static_cast<unsigned>(static_cast<unsigned long long>(gp) >> 1);
+        in.gripPressFree = (gp & 1) != 0;
+    }
 
     if (!g_firstFrameSaid) {
         g_firstFrameSaid = true;
@@ -272,9 +377,10 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
     }
 
     const mthrow::Params p{ ThrowHeightY, ThrowTrigPress, ThrowTrigRelease, ThrowReleaseSpeed, ThrowSwingHoldoffMs,
-                            kMaxVelAgeMs };
+                            kMaxVelAgeMs, WeaponThrowGrip };
     const mthrow::Step st = g_m.Update(in, p);
     if (st.muteSwing) { ++g_muteFrames; }
+    const char* gripOutcome = nullptr;   // the [GRIPTHROW] line's outcome text (grip-armed cycles only)
 
     switch (st.ev) {
     case mthrow::Event::Readying: {
@@ -297,6 +403,8 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
         break;
     case mthrow::Event::Refused:
         ++g_nRefused;
+        gripOutcome = "REFUSED - +788 still 0 after the 276 presses (the game's CanReadRightInput or UpdateThrowInput said no: no "
+                      "WeaponThrow skill, sprinting, ... INV-313)";
         // [PROBE: THROW] gate=throw_enable  site=HEADSET  log-only=no
         LOG("meleethrow: [THROW] REFUSED #%ld - +788 still 0 after the 276 presses (the game's CanReadRightInput or "
             "UpdateThrowInput said no, INV-313) | +0x110 %d | %s",
@@ -305,6 +413,7 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
         break;
     case mthrow::Event::Lost:
         ++g_nLost;
+        gripOutcome = "LOST - the game cleared +788 (UpdateThrowInput's conditions, INV-313)";
         // [PROBE: THROW] gate=throw_enable  site=HEADSET  log-only=no
         LOG("meleethrow: [THROW] LOST #%ld - the game cleared +788 %.0f ms into READY (UpdateThrowInput's conditions, "
             "INV-313) | nothing sent | +0x110 %d | swing muted %ld frame(s)",
@@ -336,6 +445,7 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
                               : !can ? "NOT CALLED - CanReadRightInput said no"
                               : after ? "CALLED - THROW REFUSED BY THE GAME (+788 still 1 after it)"
                                       : "CALLED";
+        gripOutcome = outcome;
         if (idle && can && !after) {
             g_viewReleaseEnd = GetTickCount64() + kReleaseViewMs;
             InterlockedExchange(&g_viewPhase, 2);
@@ -348,6 +458,18 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
             "[ITEM] RIGHT hand EMPTY line's timestamp minus this one",
             g_nThrow, st.relSpeed, ThrowReleaseSpeed, st.relAgeMs, st.readyMs, stateNow, nextHit, can ? 1 : 0, outcome,
             ret, before, after, cancelSent, FlagOf(self) ? 1 : 0, StateOf(self), g_muteFrames);
+        // step 2 W5 (trace 20261211_1530; RUN LW1 fix): the rope returns to the hand that threw - ONLY for an accepted ROPE throw (19
+        // comes back, the hold's own test below), and only on a change. The rope reads the name later (the flying item's update +6E58D0,
+        // the pull-back start +6E8EB0). RUN LW1: switching at every hand-changing throw froze 70-86 ms with no rope in use.
+        if (fastArm && NextHitOf(self) == 19) { RopeHandFor(WeaponHandLeft()); }
+        if (fastArm && st.src == mthrow::Source::Grip) {
+            // Plan 2026-12-11 Task 5: the grip-thrown weapon's flight takes the hand's velocity and is handed to the catch. The queued
+            // hit as FastArm reads it (after the call): 19 = the Van Crane rope throw.
+            ThrowableGripLetGo(NextHitOf(self) == 19);
+        }
+        // The hold after a throw (trace 20261211_1250; Jay: "a change to the logic after a regular throw at a zombie aswell"): any
+        // accepted throw - the trigger's or the grip's - that is not the rope throw (19 comes back) leaves the hands empty.
+        if (fastArm && WeaponThrowGrip && NextHitOf(self) != 19) { WeaponHoldArm(); }
         if (fastArm) { FastArm(self, tMs); }
         break;
     }
@@ -377,6 +499,15 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
     default:
         break;
     }
+    // 1.2 (trace 20261213_2130): a grip cycle is named only when its outcome FAILED (REFUSED / LOST / NOT CALLED / THROW REFUSED BY THE
+    // GAME) - the per-event READYING / READY / CANCEL / clean THROW lines cut
+    if (st.src == mthrow::Source::Grip && st.ev != mthrow::Event::None && gripOutcome && std::strcmp(gripOutcome, "CALLED") != 0) {
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("meleethrow: [GRIPTHROW] %s | press #%u | %s | forward/up peak (100 ms) %.2f m/s (measured %d, age %.0f ms, threshold %.2f) | %.0f ms in "
+            "READY | +788 now %d | +0x110 %d",
+            mthrow::EventName(st.ev), in.gripPressId, gripOutcome ? gripOutcome : "-", st.relSpeed, st.relValid ? 1 : 0,
+            st.relAgeMs, ThrowReleaseSpeed, st.readyMs, FlagOf(self) ? 1 : 0, StateOf(self));
+    }
 
     if (st.state == mthrow::State::Readying || st.state == mthrow::State::Ready) {
         SetViewPhase(1);
@@ -384,6 +515,59 @@ bool ThrowFrame(void* self, const float gripPos[3], const float headPos[3], cons
         SetViewPhase(0);
     }
     return st.muteSwing;
+}
+
+void GripThrowPressPoll(bool gripOk, float squeeze, int owner, bool pending)
+{
+    if (!WeaponThrowGrip) { return; }
+    if (owner < 0 || owner >= kGripOwnerCount) { owner = kGripOwnerBlocked; }   // an unknown code is never free
+    if (!g_gpFirstSaid) {
+        g_gpFirstSaid = true;
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("meleethrow: [GRIPTHROW] FIRST POLL (logged unconditionally) | weapon_throw_grip 1 | throw_enable %d | right squeeze ok %d "
+            "value %.2f | owner now: %s | loot deciding %d | press threshold %.2f / %.2f",
+            ThrowEnable ? 1 : 0, gripOk ? 1 : 0, squeeze, kGripOwnerName[owner], pending ? 1 : 0, mthrow::kGripPress,
+            mthrow::kGripRelease);
+    }
+    const bool was = g_gpDown;
+    if (!gripOk) {
+        g_gpDown = false;
+    } else if (!g_gpDown && squeeze >= mthrow::kGripPress) {
+        g_gpDown = true;
+    } else if (g_gpDown && squeeze <= mthrow::kGripRelease) {
+        g_gpDown = false;
+    }
+    if (!was && g_gpDown) {
+        ++g_gpId;
+        if (g_gpId > 0x7FFFFFFFu) { g_gpId = 1; }   // fits the publish's 31-bit id field; never 0 (the "no press yet" value)
+        g_gpPending = true;
+    }
+    if (was && !g_gpDown) {
+        // Plan 2026-12-11 Task 5: the let-go snapshot is taken by ThrowablePadByte later in this same poll (the hand history is
+        // pad-thread-only); a line only for a press that was free.
+        ThrowableGripSnapshotRequest(g_gpCurFree);
+        g_gpCurFree = false;
+    }
+    if (!g_gpDown) {
+        g_gpPending = false;   // let go before a verdict: nothing published for this press
+        return;
+    }
+    if (!g_gpPending || pending) { return; }   // already decided, or loot is still deciding it
+    g_gpPending = false;
+    const bool free = owner == kGripOwnerNone;
+    g_gpCurFree = free;
+    InterlockedExchange64(&g_gripPress, (static_cast<LONG64>(g_gpId) << 1) | (free ? 1 : 0));
+    if (!free && g_gpOwnedSaid[owner] < 4) {
+        ++g_gpOwnedSaid[owner];
+        // [PROBE: GRIPTHROW] gate=weapon_throw_grip  site=HEADSET  log-only=no
+        LOG("meleethrow: [GRIPTHROW] PRESS #%u OWNED by %s - never a throw (%ld of 4 for this owner)", g_gpId, kGripOwnerName[owner],
+            g_gpOwnedSaid[owner]);
+    }
+}
+
+long long GripThrowPressVerdict()
+{
+    return InterlockedCompareExchange64(&g_gripPress, 0, 0);
 }
 
 void ThrowTick()
@@ -419,16 +603,18 @@ void ThrowTick()
             // [PROBE: THROW] gate=throw_enable  site=HEADSET  log-only=no
             LOG("meleethrow: [THROW] ARMED (logged unconditionally) | line %.3f m | trigger %.2f / %.2f | release speed "
                 "%.2f m/s | swing hold-off %.0f ms | velocity max age %.0f ms | handler gamedll+0x%zX, "
-                "CanReadRightInput +0x%zX, OnRightAttack +0x%zX | melee_swing_mode %d, melee_r2_suppress 1",
+                "CanReadRightInput +0x%zX, OnRightAttack +0x%zX | melee_swing_mode %d, melee_r2_suppress 1 | weapon_throw_grip %d",
                 ThrowHeightY, ThrowTrigPress, ThrowTrigRelease, ThrowReleaseSpeed, ThrowSwingHoldoffMs, kMaxVelAgeMs,
                 static_cast<size_t>(kInputRva), static_cast<size_t>(kCanReadRva),
-                static_cast<size_t>(kRightAttackRva), MeleeSwingMode);
+                static_cast<size_t>(kRightAttackRva), MeleeSwingMode, WeaponThrowGrip ? 1 : 0);
         } else {
             // [PROBE: THROW] gate=throw_enable  site=HEADSET  log-only=no
             LOG("meleethrow: [THROW] NOT ARMED - %s. Nothing is called in the game.", why);
         }
     }
     InterlockedExchange(&g_armed, want);
+    // The hold after a throw (weaponhold.cpp, trace 20261211_1250): its detour installs from here while weapon_throw_grip is on.
+    WeaponHoldTick();
 }
 
 int ThrowViewPhase()
